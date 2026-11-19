@@ -129,13 +129,7 @@ export function checkRateLimit(key, limit = config.rateLimit.max, windowMs = con
 }
 
 export function getClientIP(req) {
-  const forwarded = req.headers['x-forwarded-for']
-  return (
-    (typeof forwarded === 'string' && forwarded.split(',')[0].trim()) ||
-    req.headers['x-client-ip'] ||
-    req.socket?.remoteAddress ||
-    'unknown'
-  )
+  return req.ip || req.socket?.remoteAddress || 'unknown'
 }
 
 export default {

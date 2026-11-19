@@ -22,7 +22,9 @@ export class SessionStore {
       revokedReason: null,
       createdAt: now,
       rotatedAt: now,
-      rotations: 0
+      rotations: 0,
+      tokenExpiryTracked: true,
+      latestTokenExpiryMs: null
     })
     return { sid, jti }
   }
@@ -77,11 +79,23 @@ export class SessionStore {
       .map(({ sid, revoked, revokedReason, createdAt, rotatedAt, rotations }) => ({ sid, revoked, revokedReason, createdAt, rotatedAt, rotations }))
   }
 
-  // Drop revoked families after a grace period and idle ones to bound memory.
-  prune(maxIdleMs, now = Date.now()) {
+  recordTokenExpirations(sid, accessExpSeconds, refreshExpSeconds) {
+    const family = this.families.get(sid)
+    if (!family) throw new Error('Cannot record token expiry for an unknown session')
+    if (![accessExpSeconds, refreshExpSeconds].every((value) =>
+      Number.isSafeInteger(value) && value >= 0 && Number.isSafeInteger(value * 1000))) {
+      throw new Error('Issued tokens must have valid expiration timestamps')
+    }
+    if (family.tokenExpiryTracked !== true) return
+    family.latestTokenExpiryMs = Math.max(family.latestTokenExpiryMs || 0, accessExpSeconds * 1000, refreshExpSeconds * 1000)
+  }
+
+  prune(now = Date.now()) {
     let removed = 0
     for (const [sid, family] of this.families) {
-      if (now - family.rotatedAt > maxIdleMs) {
+      if (family.tokenExpiryTracked === true &&
+          Number.isSafeInteger(family.latestTokenExpiryMs) &&
+          now >= family.latestTokenExpiryMs) {
         this.families.delete(sid)
         removed += 1
       }

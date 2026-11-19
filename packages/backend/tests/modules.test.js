@@ -1,23 +1,26 @@
 import { describe, it, expect } from 'vitest'
 import { ChainVerifier } from '../lib/chainVerifier.js'
-import { embed, cosine, canonicalize, semanticSkillScore } from '../lib/semantic.js'
+import { embed, cosine, canonicalize, createSemanticSkillScorer, semanticSkillScore } from '../lib/semantic.js'
 
 const HASH = `0x${'a'.repeat(64)}`
+const BLOCK_HASH = `0x${'b'.repeat(64)}`
+const OTHER_HASH = `0x${'c'.repeat(64)}`
 
-function provider({ receipt, head = 100 }) {
-  return { getTransactionReceipt: async () => receipt, getBlockNumber: async () => head }
+function provider({ receipt, head = 100, block = { number: 99, hash: BLOCK_HASH } }) {
+  return { getTransactionReceipt: async () => receipt, getBlockNumber: async () => head, getBlock: async () => block }
 }
 
 describe('ChainVerifier', () => {
   it('rejects malformed hashes', async () => {
     const v = new ChainVerifier(provider({ receipt: null }))
     expect((await v.verify('nope')).status).toBe('invalid')
+    expect((await v.verify({ toString: () => HASH })).status).toBe('invalid')
   })
 
   it('reports not_found, reverted, included and confirmed', async () => {
     expect((await new ChainVerifier(provider({ receipt: null })).verify(HASH)).status).toBe('not_found')
     expect((await new ChainVerifier(provider({ receipt: { status: 0, blockNumber: 99 } })).verify(HASH)).status).toBe('reverted')
-    const receipt = { status: 1, blockNumber: 99, blockHash: '0x1' }
+    const receipt = { status: 1, blockNumber: 99, blockHash: BLOCK_HASH, hash: HASH }
     expect((await new ChainVerifier(provider({ receipt, head: 100 }), { minConfirmations: 3 }).verify(HASH)).status).toBe('included')
     const confirmed = await new ChainVerifier(provider({ receipt, head: 101 }), { minConfirmations: 3 }).verify(HASH)
     expect(confirmed.status).toBe('confirmed')
@@ -25,27 +28,57 @@ describe('ChainVerifier', () => {
   })
 
   it('flags unexpected recipients', async () => {
-    const receipt = { status: 1, blockNumber: 99, to: '0xAbc' }
+    const receipt = { status: 1, blockNumber: 99, blockHash: BLOCK_HASH, hash: HASH, to: '0xAbc' }
     const result = await new ChainVerifier(provider({ receipt })).verify(HASH, { expectedTo: '0xdef' })
     expect(result.status).toBe('mismatch')
   })
 
-  it('detects reorgs by missing receipt or changed block hash', async () => {
-    expect((await new ChainVerifier(provider({ receipt: null })).detectReorg(HASH, '0x1')).reorged).toBe(true)
-    const changed = new ChainVerifier(provider({ receipt: { blockHash: '0x2' } }))
-    expect((await changed.detectReorg(HASH, '0x1')).reorged).toBe(true)
-    const same = new ChainVerifier(provider({ receipt: { blockHash: '0x1' } }))
-    expect((await same.detectReorg(HASH, '0x1')).reorged).toBe(false)
+  it('checks the RPC network and rejects invalid confirmations and receipts', async () => {
+    const receipt = { status: 1, blockNumber: 99, blockHash: BLOCK_HASH, hash: HASH }
+    const rpc = { ...provider({ receipt }), getNetwork: async () => ({ chainId: 8453n }) }
+    expect((await new ChainVerifier(rpc).verify(HASH, { expectedChainId: 1 })).reason).toBe('unexpected_chain')
+    expect((await new ChainVerifier(rpc).verify(HASH, { expectedChainId: 8453 })).status).toBe('included')
+    expect(() => new ChainVerifier(rpc, { minConfirmations: 0 })).toThrow('positive integer')
+    expect(() => new ChainVerifier(rpc, { minConfirmations: NaN })).toThrow('positive integer')
+    expect((await new ChainVerifier(provider({ receipt: { ...receipt, status: null } })).verify(HASH)).reason).toBe('invalid_receipt')
+    expect((await new ChainVerifier(provider({ receipt: { ...receipt, blockHash: null } })).verify(HASH)).reason).toBe('invalid_receipt')
+    expect((await new ChainVerifier(provider({ receipt, head: 98 })).verify(HASH)).reason).toBe('invalid_chain_head')
+  })
+
+  it('rejects mismatched transactions and non-canonical or unavailable blocks', async () => {
+    const receipt = { status: 1, blockNumber: 99, blockHash: BLOCK_HASH, hash: HASH }
+    expect((await new ChainVerifier(provider({ receipt: { ...receipt, hash: OTHER_HASH } })).verify(HASH)).reason).toBe('unexpected_transaction')
+    expect((await new ChainVerifier(provider({ receipt: { ...receipt, hash: null } })).verify(HASH)).reason).toBe('invalid_receipt')
+    for (const block of [null, { number: 98, hash: BLOCK_HASH }, { number: 99, hash: 'malformed' }]) {
+      expect((await new ChainVerifier(provider({ receipt, block })).verify(HASH)).reason).toBe('canonical_block_unavailable')
+    }
+    expect((await new ChainVerifier(provider({ receipt, block: { number: 99, hash: OTHER_HASH } })).verify(HASH)).reason).toBe('non_canonical_receipt')
+    expect((await new ChainVerifier(provider({ receipt, block: { number: 99, hash: BLOCK_HASH.toUpperCase().replace('0X', '0x') } })).verify(HASH)).status).toBe('included')
+    const rpc = provider({ receipt })
+    rpc.getBlock = async () => { throw new Error('RPC unavailable') }
+    await expect(new ChainVerifier(rpc).verify(HASH)).rejects.toThrow('RPC unavailable')
+  })
+
+  it('reports indeterminate evidence and detects non-canonical or changed blocks', async () => {
+    const receipt = { hash: HASH, blockHash: BLOCK_HASH, blockNumber: 99 }
+    expect((await new ChainVerifier(provider({ receipt: null })).detectReorg(HASH, BLOCK_HASH)).reorged).toBe(true)
+    expect((await new ChainVerifier(provider({ receipt })).detectReorg(HASH, OTHER_HASH)).reason).toBe('block_hash_changed')
+    expect((await new ChainVerifier(provider({ receipt })).detectReorg(HASH, BLOCK_HASH)).reorged).toBe(false)
+    expect((await new ChainVerifier(provider({ receipt, block: { number: 99, hash: OTHER_HASH } })).detectReorg(HASH, BLOCK_HASH)).reason).toBe('non_canonical_receipt')
+    expect((await new ChainVerifier(provider({ receipt, block: null })).detectReorg(HASH, BLOCK_HASH)).reorged).toBeNull()
+    expect((await new ChainVerifier(provider({ receipt: { ...receipt, blockHash: null } })).detectReorg(HASH, BLOCK_HASH)).reorged).toBeNull()
+    expect((await new ChainVerifier(provider({ receipt })).detectReorg(HASH, null)).reorged).toBeNull()
   })
 })
 
 describe('semantic matcher', () => {
   it('canonicalizes synonyms', () => {
-    expect(canonicalize('Smart Contract developer')).toContain('solidity')
+    expect(canonicalize('Machine learning machine learning')).toBe('ml ml')
+    expect(canonicalize('front-end node.js PostgreSQL')).toBe('frontend nodejs postgres')
   })
 
   it('scores synonyms and typos above unrelated terms', () => {
-    const synonym = cosine(embed('smart contract'), embed('solidity'))
+    const synonym = cosine(embed('machine learning'), embed('ml'))
     const typo = cosine(embed('solidty'), embed('solidity'))
     const unrelated = cosine(embed('figma'), embed('kubernetes'))
     expect(synonym).toBeGreaterThan(0.9)
@@ -54,8 +87,19 @@ describe('semantic matcher', () => {
   })
 
   it('finds the best matching expertise term for a profile', () => {
-    const profile = { expertise: ['solidity', 'defi'], bio: 'audits' }
-    expect(semanticSkillScore('smart contract', profile)).toBeGreaterThan(semanticSkillScore('figma', profile))
+    const profile = { expertise: ['machine learning', 'defi'], bio: 'audits' }
+    expect(semanticSkillScore('ml', profile)).toBeGreaterThan(semanticSkillScore('figma', profile))
+    expect(createSemanticSkillScorer('ml')(profile)).toBe(semanticSkillScore('ml', profile))
+  })
+
+  it('does not equate related but distinct skills', () => {
+    for (const [left, right] of [
+      ['react', 'frontend'], ['solidity', 'smart contract'], ['data science', 'machine learning'],
+      ['figma', 'design'], ['sre', 'devops'], ['audit', 'security']
+    ]) {
+      expect(canonicalize(left)).not.toBe(canonicalize(right))
+      expect(cosine(embed(left), embed(right))).toBeLessThan(0.9)
+    }
   })
 })
 

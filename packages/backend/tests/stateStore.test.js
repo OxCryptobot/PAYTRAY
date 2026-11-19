@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
-import { SnapshotWriter } from '../lib/stateStore.js'
+import fs from 'fs/promises'
+import os from 'os'
+import path from 'path'
+import { loadStateSnapshot, saveStateSnapshot, SnapshotWriter } from '../lib/stateStore.js'
 
 function deferred() {
   let resolve
@@ -20,6 +23,7 @@ describe('SnapshotWriter', () => {
       snapshots.push(snapshot.value)
       if (snapshots.length === 1) await firstWrite.promise
     })
+
     const writer = new SnapshotWriter(() => ({ value }), save)
     writer.markDirty()
     const first = writer.flush()
@@ -50,5 +54,195 @@ describe('SnapshotWriter', () => {
     const writer = new SnapshotWriter(() => ({ value: 1 }), save)
     await expect(writer.flush(true)).resolves.toBe(true)
     expect(save).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('snapshot files', () => {
+  it('validates optional withdrawal idempotency bindings before reading or replacing snapshots', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'paytray-withdraw-bindings-'))
+    try {
+      const file = path.join(dir, 'state.json')
+      const good = { version: 1, paymentWithdrawIdempotency: [['key', {
+        ownerWallet: '0x1234567890123456789012345678901234567890', streamId: '1', amount: 2
+      }]] }
+      await saveStateSnapshot(file, good)
+      const prior = await fs.readFile(file, 'utf8')
+      for (const binding of [{}, { ...good.paymentWithdrawIdempotency[0][1], amount: -1 },
+        { ...good.paymentWithdrawIdempotency[0][1], streamId: '01' }]) {
+        const bad = { version: 1, paymentWithdrawIdempotency: [['key', binding]] }
+        await expect(saveStateSnapshot(file, bad)).rejects.toThrow('malformed paymentWithdrawIdempotency')
+        expect(await fs.readFile(file, 'utf8')).toBe(prior)
+        await fs.writeFile(file, JSON.stringify(bad))
+        await expect(loadStateSnapshot(file)).rejects.toThrow('malformed paymentWithdrawIdempotency')
+        await fs.writeFile(file, prior)
+      }
+      expect(await loadStateSnapshot(file)).toEqual(good)
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('atomically replaces a snapshot with owner-only permissions', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'paytray-state-'))
+    try {
+      const file = path.join(dir, 'state.json')
+      await saveStateSnapshot(file, { version: 1 })
+      await saveStateSnapshot(file, { version: 1, profiles: [] })
+      expect(await loadStateSnapshot(file)).toEqual({ version: 1, profiles: [] })
+      expect((await fs.stat(file)).mode & 0o777).toBe(0o600)
+      expect(await fs.readdir(dir)).toEqual(['state.json'])
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects invalid snapshots instead of silently restoring partial state', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'paytray-state-'))
+    try {
+      const file = path.join(dir, 'state.json')
+      expect(await loadStateSnapshot(file)).toBeNull()
+      await expect(loadStateSnapshot(file, { requireExisting: true })).rejects.toThrow('Required state snapshot does not exist')
+      const invalid = [
+        ['null', 'expected an object'],
+        ['[]', 'expected an object'],
+        ['{}', 'unsupported version'],
+        ['{"version":3}', 'unsupported version'],
+        ['{"version":2}', 'missing profiles'],
+        ['{"version":1,"paymentStreams":null}', 'paymentStreams must be an array'],
+        ['{"version":1,"paymentStreams":[["1"]]}', 'malformed paymentStreams entry'],
+        ['{"version":1,"profiles":[["1",{}],["1",{}]]}', 'duplicate profiles key'],
+        ['{"version":1,"sessions":[{"sid":"x","currentJti":"j"}]}', 'malformed session'],
+        ['{"version":1,"sessions":[{"sid":"x","currentJti":"j","revoked":true},{"sid":"x","currentJti":"k","revoked":false}]}', 'duplicate session'],
+        ['{"version":1,"reputationEvents":[null]}', 'malformed reputationEvents'],
+        ['{"version":1,"rankingModel":[]}', 'malformed rankingModel']
+      ]
+      for (const [contents, reason] of invalid) {
+        await fs.writeFile(file, contents)
+        await expect(loadStateSnapshot(file)).rejects.toThrow(reason)
+        expect(await fs.readFile(file, 'utf8')).toBe(contents)
+      }
+      await fs.writeFile(file, '{"version":1,"profiles":[]}')
+      await expect(loadStateSnapshot(file)).resolves.toEqual({ version: 1, profiles: [] })
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('requires every v2 section on read and prevents invalid replacements', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'paytray-state-v2-'))
+    try {
+      const file = path.join(dir, 'state.json')
+      const snapshot = {
+        version: 2, updatedAt: '2026-11-14T00:00:00.000Z', learningTrustPolicy: 'test',
+        profiles: [], paymentStreams: [], calls: [], matchSessions: [], conversationThreads: [],
+        engagementContracts: [], trustSignals: [], offchainLedger: [], identityLinks: [],
+        sessionArtifacts: [], chainRegistry: [], paymentCreateIdempotency: [], queueJobs: [],
+        extensionHooks: [], webhookDeliveries: [], reputationEvents: [], sessions: [],
+        rankingModel: {}, learner: {}, riskLearner: {}, selfReview: {}
+      }
+      await saveStateSnapshot(file, snapshot)
+      expect(await loadStateSnapshot(file)).toEqual(snapshot)
+      const prior = await fs.readFile(file, 'utf8')
+      for (const section of Object.keys(snapshot).filter((key) => key !== 'version')) {
+        const partial = { ...snapshot }
+        delete partial[section]
+        await expect(saveStateSnapshot(file, partial)).rejects.toThrow(`missing ${section}`)
+        expect(await fs.readFile(file, 'utf8')).toBe(prior)
+        await fs.writeFile(file, JSON.stringify(partial))
+        await expect(loadStateSnapshot(file)).rejects.toThrow(`missing ${section}`)
+        await fs.writeFile(file, prior)
+      }
+      await expect(saveStateSnapshot(file, { ...snapshot, learner: null })).rejects.toThrow('malformed learner')
+      await expect(saveStateSnapshot(file, { ...snapshot, profiles: [['1', undefined]] })).rejects.toThrow('malformed profiles entry')
+      expect(await fs.readFile(file, 'utf8')).toBe(prior)
+      expect(await fs.readdir(dir)).toEqual(['state.json'])
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('validates optional ID high-water marks on load and before replacing state', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'paytray-state-ids-'))
+    try {
+      const file = path.join(dir, 'state.json')
+      const good = { version: 1, idHighWater: { identityLinks: 12, reputationEvents: 0 } }
+      await saveStateSnapshot(file, good)
+      const prior = await fs.readFile(file, 'utf8')
+      for (const idHighWater of [null, [], { identityLinks: -1 }, { identityLinks: 1.5 },
+        { identityLinks: '12' }, { identityLinks: Number.MAX_SAFE_INTEGER + 1 }, { unknown: 3 }]) {
+        const bad = { version: 1, idHighWater }
+        await expect(saveStateSnapshot(file, bad)).rejects.toThrow('malformed idHighWater')
+        expect(await fs.readFile(file, 'utf8')).toBe(prior)
+        await fs.writeFile(file, JSON.stringify(bad))
+        await expect(loadStateSnapshot(file)).rejects.toThrow('malformed idHighWater')
+        await fs.writeFile(file, prior)
+      }
+      expect(await loadStateSnapshot(file)).toEqual(good)
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('optionally rejects downgraded versions and malformed IDs on read and before replacement', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'paytray-state-strict-'))
+    try {
+      const file = path.join(dir, 'state.json')
+      const options = { requireV2: true, validateRecordIds: true }
+      const snapshot = {
+        version: 2, updatedAt: '2026-11-16T00:00:00.000Z', learningTrustPolicy: 'test',
+        profiles: [], paymentStreams: [], calls: [], matchSessions: [], conversationThreads: [],
+        engagementContracts: [], trustSignals: [], offchainLedger: [], identityLinks: [],
+        sessionArtifacts: [], chainRegistry: [], paymentCreateIdempotency: [], queueJobs: [],
+        extensionHooks: [], webhookDeliveries: [], reputationEvents: [], sessions: [],
+        rankingModel: {}, learner: {}, riskLearner: {}, selfReview: {}
+      }
+      await saveStateSnapshot(file, snapshot, options)
+      const prior = await fs.readFile(file, 'utf8')
+      const invalid = [
+        [{ ...snapshot, version: 1 }, 'version 2 required'],
+        ...['paymentStreams', 'calls', 'matchSessions', 'conversationThreads', 'engagementContracts',
+          'trustSignals', 'identityLinks', 'sessionArtifacts', 'queueJobs', 'extensionHooks', 'webhookDeliveries']
+          .map((section) => [{ ...snapshot, [section]: [['1', { id: '2' }]] }, `invalid ${section} ID`]),
+        [{ ...snapshot, queueJobs: [['01', { id: '01' }]] }, 'invalid queueJobs ID'],
+        [{ ...snapshot, queueJobs: [['9007199254740992', { id: '9007199254740992' }]] }, 'invalid queueJobs ID'],
+        [{ ...snapshot, conversationThreads: [['1', { id: '1' }]] }, 'malformed conversationThreads 1 messages'],
+        [{ ...snapshot, conversationThreads: [['1', { id: '1', messages: [{ id: '2' }, { id: '2' }] }]] }, 'duplicate conversationThreads 1 messages ID'],
+        [{ ...snapshot, reputationEvents: [{ id: '1' }, { id: '1' }] }, 'duplicate reputationEvents ID'],
+        [{ ...snapshot, reputationEvents: [{ id: 1 }] }, 'invalid reputationEvents ID']
+      ]
+      for (const [value, reason] of invalid) {
+        await expect(saveStateSnapshot(file, value, options)).rejects.toThrow(reason)
+        expect(await fs.readFile(file, 'utf8')).toBe(prior)
+        await fs.writeFile(file, JSON.stringify(value))
+        await expect(loadStateSnapshot(file, options)).rejects.toThrow(reason)
+        await fs.writeFile(file, prior)
+      }
+      const valid = {
+        ...snapshot, conversationThreads: [['3', { id: '3', messages: [{ id: '7' }] }]],
+        reputationEvents: [{ id: '7' }], paymentStreams: [['2', { id: '2' }]]
+      }
+      await saveStateSnapshot(file, valid, options)
+      expect(await loadStateSnapshot(file, options)).toEqual(valid)
+      await fs.writeFile(file, '{"version":1,"reputationEvents":[{"id":"1"},{"id":"1"}]}')
+      await expect(loadStateSnapshot(file)).resolves.toMatchObject({ version: 1 })
+      await expect(loadStateSnapshot(file, { validateRecordIds: true })).rejects.toThrow('duplicate reputationEvents ID')
+      await fs.unlink(file)
+      expect(await loadStateSnapshot(file, options)).toBeNull()
+      await expect(loadStateSnapshot(file, { ...options, requireExisting: true })).rejects.toThrow('does not exist')
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('removes its temporary file when replacement fails', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'paytray-state-'))
+    try {
+      const target = path.join(dir, 'target')
+      await fs.mkdir(target)
+      await expect(saveStateSnapshot(target, { version: 1 })).rejects.toThrow()
+      expect(await fs.readdir(dir)).toEqual(['target'])
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
   })
 })

@@ -1,10 +1,14 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import request from 'supertest'
 import { Wallet } from 'ethers'
 import fs from 'fs/promises'
+import http from 'http'
+import dns from 'node:dns'
+import undici from 'undici'
 import config from '../lib/config.js'
 import { rateLimitMap } from '../lib/security.js'
 import { generateTokenPair } from '../lib/security.js'
+import { ChainVerifier } from '../lib/chainVerifier.js'
 import app, { setChainVerifier } from '../server.js'
 
 async function createChallenge(walletAddress) {
@@ -75,11 +79,55 @@ describe('PayTray backend skeleton', () => {
     expect(response.body.checks.database).toBe('unconfigured')
   })
 
+  it('does not trust client-supplied IP headers without a configured proxy', async () => {
+    const originalTrust = app.get('trust proxy')
+    const originalLimit = config.rateLimit.tokenGenLimit
+    app.set('trust proxy', 0)
+    config.rateLimit.tokenGenLimit = 2
+    rateLimitMap.clear()
+    try {
+      const wallet = Wallet.createRandom()
+      for (let i = 1; i <= 3; i += 1) {
+        const response = await request(app)
+          .post('/api/auth/challenge')
+          .set('X-Forwarded-For', `192.0.2.${i}`)
+          .set('X-Client-IP', `198.51.100.${i}`)
+          .send({ wallet: wallet.address })
+        expect(response.status).toBe(i < 3 ? 200 : 429)
+      }
+    } finally {
+      app.set('trust proxy', originalTrust)
+      config.rateLimit.tokenGenLimit = originalLimit
+      rateLimitMap.clear()
+    }
+  })
+
+  it('uses the trusted proxy hop rather than a spoofed leftmost address', async () => {
+    const originalTrust = app.get('trust proxy')
+    const originalLimit = config.rateLimit.tokenGenLimit
+    app.set('trust proxy', 1)
+    config.rateLimit.tokenGenLimit = 2
+    rateLimitMap.clear()
+    try {
+      const wallet = Wallet.createRandom()
+      for (let i = 1; i <= 3; i += 1) {
+        const response = await request(app)
+          .post('/api/auth/challenge')
+          .set('X-Forwarded-For', `192.0.2.${i}, 198.51.100.10`)
+          .send({ wallet: wallet.address })
+        expect(response.status).toBe(i < 3 ? 200 : 429)
+      }
+    } finally {
+      app.set('trust proxy', originalTrust)
+      config.rateLimit.tokenGenLimit = originalLimit
+      rateLimitMap.clear()
+    }
+  })
+
   it('rejects invalid wallet signatures at login', async () => {
     const challengeResponse = await request(app).post('/api/auth/challenge').send({
       wallet: '0x742d35Cc6634C0532925a3b844Bc9e7595f42bE0'
     })
-
     expect(challengeResponse.status).toBe(200)
 
     const response = await request(app)
@@ -474,6 +522,97 @@ describe('PayTray backend skeleton', () => {
     expect(forbiddenResponse.status).toBe(403)
   })
 
+  it('freezes cancelled stream accrual and does not extend it on repeat cancellation', async () => {
+    const sender = Wallet.createRandom()
+    const recipient = Wallet.createRandom()
+    const senderToken = await loginWallet(sender)
+    const recipientToken = await loginWallet(recipient)
+    const outsiderToken = await loginWallet(Wallet.createRandom())
+    const created = await request(app).post('/api/payments/streams').set('Authorization', `Bearer ${senderToken}`)
+      .send({ recipientWallet: recipient.address, token: 'USDC', amount: 10, duration: 100 })
+    expect(created.status).toBe(200)
+    const streamId = created.body.stream.id
+    const start = created.body.stream.start_time
+    let time = (start + 25) * 1000
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => time)
+    const call = (token, endpoint) => request(app).post(`/api/payments/streams/${streamId}/${endpoint}`)
+      .set('Authorization', `Bearer ${token}`)
+    try {
+      expect((await call(outsiderToken, 'cancel').send({})).status).toBe(403)
+      expect((await call(senderToken, 'cancel').send({})).status).toBe(200)
+      time = (start + 75) * 1000
+      expect((await call(recipientToken, 'cancel').send({})).status).toBe(200)
+      const stats = await request(app).get(`/api/payments/streams/${streamId}/stats`).set('Authorization', `Bearer ${recipientToken}`)
+      expect(stats.body.stats.streamed).toBe(2.5)
+      expect(stats.body.stats.available).toBe(2.5)
+      expect((await call(recipientToken, 'withdraw').send({ amount: 2 })).status).toBe(200)
+      expect((await call(recipientToken, 'withdraw').send({ amount: 1 })).status).toBe(429)
+      const stream = await request(app).get(`/api/payments/streams/${streamId}`).set('Authorization', `Bearer ${senderToken}`)
+      expect(stream.body.stream.cancelledAtSeconds).toBe(start + 25)
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it('does not acknowledge cancellation until its cutoff is saved, including on retry', async () => {
+    const sender = Wallet.createRandom()
+    const token = await loginWallet(sender)
+    const created = await request(app).post('/api/payments/streams').set('Authorization', `Bearer ${token}`)
+      .send({ recipientWallet: Wallet.createRandom().address, token: 'USDC', amount: 10, duration: 3600 })
+    expect(created.status).toBe(200)
+    const dir = await fs.mkdtemp('/tmp/paytray-cancel-')
+    const originalPath = config.state.filePath
+    config.state.filePath = `${dir}/state.json`
+    const renameSpy = vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('cancellation save failed'))
+    try {
+      const cancel = () => request(app).post(`/api/payments/streams/${created.body.stream.id}/cancel`)
+        .set('Authorization', `Bearer ${token}`).send({})
+      expect((await cancel()).status).toBe(500)
+      const afterFailure = await request(app).get(`/api/payments/streams/${created.body.stream.id}`)
+        .set('Authorization', `Bearer ${token}`)
+      expect(afterFailure.body.stream.status).toBe('cancelled')
+      expect((await cancel()).status).toBe(200)
+      const snapshot = JSON.parse(await fs.readFile(config.state.filePath, 'utf8'))
+      const saved = snapshot.paymentStreams.find(([id]) => id === created.body.stream.id)[1]
+      expect(saved).toMatchObject({ status: 'cancelled', cancelledAtSeconds: afterFailure.body.stream.cancelledAtSeconds })
+    } finally {
+      renameSpy.mockRestore()
+      config.state.filePath = originalPath
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('retries a keyed prototype withdrawal after a snapshot write failure without applying it twice', async () => {
+    const sender = Wallet.createRandom()
+    const token = await loginWallet(sender)
+    const created = await request(app).post('/api/payments/streams').set('Authorization', `Bearer ${token}`)
+      .send({ recipientWallet: Wallet.createRandom().address, token: 'USDC', amount: 10, duration: 100 })
+    expect(created.status).toBe(200)
+    const streamId = created.body.stream.id
+    const clock = vi.spyOn(Date, 'now').mockReturnValue((created.body.stream.stop_time + 1) * 1000)
+    const dir = await fs.mkdtemp('/tmp/paytray-withdraw-failure-')
+    const originalPath = config.state.filePath
+    config.state.filePath = `${dir}/state.json`
+    const renameSpy = vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('withdrawal save failed'))
+    const withdraw = (amount) => request(app).post(`/api/payments/streams/${streamId}/withdraw`)
+      .set('Authorization', `Bearer ${token}`).set('x-idempotency-key', 'failed-withdrawal').send({ amount })
+    try {
+      expect((await withdraw(2)).status).toBe(500)
+      const replay = await withdraw(2)
+      expect(replay.status).toBe(200)
+      expect(replay.body.idempotentReplay).toBe(true)
+      expect((await withdraw(3)).status).toBe(409)
+      const snapshot = JSON.parse(await fs.readFile(config.state.filePath, 'utf8'))
+      expect(snapshot.paymentStreams.find(([id]) => id === streamId)[1].withdrawn).toBe(2)
+      expect(snapshot.paymentWithdrawIdempotency.find(([key]) => key === 'failed-withdrawal')[1].amount).toBe(2)
+    } finally {
+      renameSpy.mockRestore()
+      clock.mockRestore()
+      config.state.filePath = originalPath
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('returns explicit validation error when profile search query is missing', async () => {
     const response = await request(app).get('/api/profiles/search')
 
@@ -605,6 +744,34 @@ describe('PayTray backend skeleton', () => {
     expect(replayResponse.status).toBe(200)
     expect(replayResponse.body.idempotentReplay).toBe(true)
     expect(replayResponse.body.stream.id).toBe(firstResponse.body.stream.id)
+  })
+
+  it('does not acknowledge a failed stream save and persists an idempotent retry', async () => {
+    const sender = Wallet.createRandom()
+    const recipient = Wallet.createRandom()
+    const token = await loginWallet(sender)
+    const dir = await fs.mkdtemp('/tmp/paytray-create-failure-')
+    const previousPath = config.state.filePath
+    config.state.filePath = `${dir}/state.json`
+    const rename = vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('stream save failed'))
+    const create = () => request(app).post('/api/payments/streams')
+      .set('Authorization', `Bearer ${token}`)
+      .set('x-idempotency-key', `failure-${sender.address}`)
+      .send({ recipientWallet: recipient.address, token: 'USDC', amount: 5, duration: 3600 })
+    try {
+      expect((await create()).status).toBe(500)
+      const replay = await create()
+      expect(replay.status).toBe(200)
+      expect(replay.body.idempotentReplay).toBe(true)
+      const saved = JSON.parse(await fs.readFile(config.state.filePath, 'utf8'))
+      expect(saved.paymentStreams.find(([id]) => id === replay.body.stream.id)).toBeDefined()
+      expect(saved.paymentCreateIdempotency.find(([key]) => key === `failure-${sender.address}`)[1].streamId)
+        .toBe(replay.body.stream.id)
+    } finally {
+      rename.mockRestore()
+      config.state.filePath = previousPath
+      await fs.rm(dir, { recursive: true, force: true })
+    }
   })
 
   it('rejects idempotency key reuse with different stream payload', async () => {
@@ -876,6 +1043,10 @@ describe('PayTray backend skeleton', () => {
     expect(trainResponse.body.model.version).toBeGreaterThan(0)
     expect(trainResponse.body.model.trainedAt).toBeDefined()
     expect(trainResponse.body.model.evaluation.sampleSize).toBeGreaterThan(0)
+    expect(trainResponse.body.model).toMatchObject({ evidence: 'unverified_self_reported_outcomes', decisionEligible: false })
+    expect(trainResponse.body.model.evaluation).toMatchObject({
+      evidence: 'unverified_self_reported_outcomes', isHeldOut: false, decisionEligible: false
+    })
 
     const evaluateResponse = await request(app)
       .post('/api/intelligence/ranking/evaluate')
@@ -883,6 +1054,9 @@ describe('PayTray backend skeleton', () => {
       .send({})
 
     expect(evaluateResponse.status).toBe(200)
+    expect(evaluateResponse.body.evaluation).toMatchObject({
+      evidence: 'unverified_self_reported_outcomes', isHeldOut: false, decisionEligible: false
+    })
     expect(evaluateResponse.body.evaluation.metrics.completionPaidRate).toBeGreaterThanOrEqual(0)
 
     const modelResponse = await request(app)
@@ -892,6 +1066,10 @@ describe('PayTray backend skeleton', () => {
     expect(modelResponse.status).toBe(200)
     expect(modelResponse.body.evaluation).toBeDefined()
     expect(modelResponse.body.model.weights).toBeDefined()
+    expect(modelResponse.body.model).toMatchObject({
+      evidence: 'unverified_self_reported_outcomes', decisionEligible: false,
+      evaluation: { evidence: 'unverified_self_reported_outcomes', isHeldOut: false, decisionEligible: false }
+    })
 
     const riskResponse = await request(app)
       .post('/api/intelligence/risk/payments/score')
@@ -955,7 +1133,7 @@ describe('PayTray backend skeleton', () => {
       .set('Authorization', `Bearer ${token}`)
       .send({ chainId: 42161, reason: 'scale testing' })
 
-    expect([200, 409]).toContain(chainEnableResponse.status)
+    expect(chainEnableResponse.status).toBe(403)
 
     const sloResponse = await request(app)
       .get('/api/ops/slo')
@@ -988,23 +1166,37 @@ describe('PayTray backend skeleton', () => {
     }
   })
 
-  it('rejects chain expansion when reliability sample size is below threshold', async () => {
+  it('rejects chain expansion despite unverified reflected streams and permissive thresholds', async () => {
     const operator = new Wallet('0xc5c45e7048ea387ee2eb7a9cef381fd27a7da3f3ebf4f11fbc87ba66dcf6b31f')
-    const token = await loginWallet(operator)
+    const previousAdmins = config.auth.adminWallets
     const originalMinSamples = config.payments.reliabilityMinSamples
+    const originalTarget = config.payments.reliabilityTargetPct
 
     try {
-      config.payments.reliabilityMinSamples = Number.MAX_SAFE_INTEGER
-
-      const chainEnableResponse = await request(app)
-        .post('/api/ops/chains/enable')
-        .set('Authorization', `Bearer ${token}`)
-        .send({ chainId: 42161, reason: 'sample-size gate test' })
-
-      expect(chainEnableResponse.status).toBe(409)
-      expect(chainEnableResponse.body.error).toContain('Insufficient reliability evidence')
+      config.auth.adminWallets = [operator.address.toLowerCase()]
+      const token = await loginWallet(operator)
+      const stream = await request(app).post('/api/payments/streams').set('Authorization', `Bearer ${token}`)
+        .send({ recipientWallet: Wallet.createRandom().address, token: 'USDC', amount: 10, duration: 3600 })
+      expect(stream.status).toBe(200)
+      for (const state of ['included', 'reflected']) {
+        expect((await request(app).post(`/api/payments/streams/${stream.body.stream.id}/confirm`)
+          .set('Authorization', `Bearer ${token}`).send({ state })).status).toBe(200)
+      }
+      config.payments.reliabilityMinSamples = 0
+      config.payments.reliabilityTargetPct = 0
+      const response = await request(app).post('/api/ops/chains/enable')
+        .set('Authorization', `Bearer ${token}`).send({ chainId: 42161 })
+      expect(response.status).toBe(503)
+      expect(response.body.error).toContain('disabled pending verified settlement')
+      const chains = await request(app).get('/api/ops/chains').set('Authorization', `Bearer ${token}`)
+      expect(chains.body.chains['42161']?.enabled).not.toBe(true)
+      const health = await request(app).get('/api/health')
+      expect(health.body.metrics.reliability).toMatchObject({ reliabilityPct: null, evidence: 'unverified_stream_states' })
+      expect(health.body.metrics.reliability.reflectedStreams).toBeGreaterThan(0)
     } finally {
+      config.auth.adminWallets = previousAdmins
       config.payments.reliabilityMinSamples = originalMinSamples
+      config.payments.reliabilityTargetPct = originalTarget
     }
   })
 
@@ -1177,9 +1369,11 @@ describe('PayTray backend skeleton', () => {
 
       expect(signedDeliveryResponse.status).toBe(200)
       const signedDelivery = signedDeliveryResponse.body.deliveries.find((delivery) => delivery.hookId === hookResponse.body.hook.id)
-      expect(typeof signedDelivery.lastSignature).toBe('string')
-      expect(signedDelivery.lastSignature.startsWith('v1=')).toBe(true)
-      expect(typeof signedDelivery.lastSignatureTimestamp).toBe('string')
+      const originalDelivery = deliveriesResponse.body.deliveries.find((delivery) => delivery.id === signedDelivery.id)
+      expect(signedDelivery).toEqual(originalDelivery)
+      const preview = processResponse.body.results.find((result) => result.id === signedDelivery.id)
+      expect(preview.signature.startsWith('v1=')).toBe(true)
+      expect(typeof preview.signatureTimestamp).toBe('string')
     } finally {
       config.webhooks.signingSecret = originalSigningSecret
     }
@@ -1228,10 +1422,686 @@ describe('PayTray backend skeleton', () => {
       expect(deliveriesResponse.status).toBe(200)
       const delivery = deliveriesResponse.body.deliveries.find((item) => item.hookId === hookResponse.body.hook.id)
       expect(delivery).toBeDefined()
-      expect(delivery.lastSignature).toBeNull()
-      expect(typeof delivery.lastSignatureTimestamp).toBe('string')
+      expect(delivery.status).toBe('pending')
+      expect(delivery.attempts).toBe(0)
+      const preview = processResponse.body.results.find((result) => result.id === delivery.id)
+      expect(preview.signature).toBeNull()
+      expect(typeof preview.signatureTimestamp).toBe('string')
     } finally {
       config.webhooks.signingSecret = originalSigningSecret
+    }
+  })
+
+  it('persists in-flight deliveries before dispatch and prevents concurrent dispatch', async () => {
+    const owner = Wallet.createRandom()
+    const token = await loginWallet(owner)
+    const hook = await request(app).post('/api/extensions/hooks').set('Authorization', `Bearer ${token}`)
+      .send({ event: 'reputation.event.created', callbackUrl: 'https://example.com/hook' })
+    expect(hook.status).toBe(200)
+    await request(app).post('/api/reputation/events').set('Authorization', `Bearer ${token}`)
+      .send({ wallet: owner.address, outcome: 'completed', paidMinutes: 1 })
+    const previousPath = config.state.filePath
+    const previousOrigins = config.webhooks.allowedOrigins
+    config.webhooks.allowedOrigins = ['https://example.com']
+    const dir = await fs.mkdtemp('/tmp/paytray-webhook-')
+    config.state.filePath = `${dir}/state.json`
+    let release
+    let started
+    const gate = new Promise((resolve) => { release = resolve })
+    const began = new Promise((resolve) => { started = resolve })
+    const fetchMock = vi.spyOn(undici, 'fetch').mockImplementation(async () => {
+      started()
+      await gate
+      return { ok: true }
+    })
+    try {
+      const process = () => request(app).post('/api/ops/webhooks/process').set('Authorization', `Bearer ${token}`).send({ dryRun: false })
+      const first = process().then((response) => response)
+      await began
+      const snapshot = JSON.parse(await fs.readFile(config.state.filePath, 'utf8'))
+      const persisted = snapshot.webhookDeliveries.find(([, value]) => value.hookId === hook.body.hook.id)[1]
+      expect(persisted.status).toBe('processing')
+      expect(persisted.attempts).toBe(1)
+      const second = await process()
+      expect(second.body.processed).toBe(0)
+      release()
+      expect((await first).status).toBe(200)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(JSON.parse(fetchMock.mock.calls[0][1].body).deliveryId).toBe(persisted.id)
+      expect(fetchMock.mock.calls[0][1].redirect).toBe('error')
+      const deliveries = await request(app).get('/api/ops/webhooks/deliveries').set('Authorization', `Bearer ${token}`)
+      expect(deliveries.body.deliveries.find((item) => item.hookId === hook.body.hook.id).status).toBe('delivered')
+    } finally {
+      release()
+      fetchMock.mockRestore()
+      config.state.filePath = previousPath
+      config.webhooks.allowedOrigins = previousOrigins
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('does not send if the in-flight snapshot cannot be persisted', async () => {
+    const owner = Wallet.createRandom()
+    const token = await loginWallet(owner)
+    const hook = await request(app).post('/api/extensions/hooks').set('Authorization', `Bearer ${token}`)
+      .send({ event: 'reputation.event.created', callbackUrl: 'https://example.com/hook' })
+    expect(hook.status).toBe(200)
+    await request(app).post('/api/reputation/events').set('Authorization', `Bearer ${token}`)
+      .send({ wallet: owner.address, outcome: 'completed', paidMinutes: 1 })
+    const previousPath = config.state.filePath
+    const previousOrigins = config.webhooks.allowedOrigins
+    config.webhooks.allowedOrigins = ['https://example.com']
+    const dir = await fs.mkdtemp('/tmp/paytray-webhook-')
+    config.state.filePath = dir
+    const fetchMock = vi.spyOn(undici, 'fetch')
+    try {
+      const result = await request(app).post('/api/ops/webhooks/process').set('Authorization', `Bearer ${token}`).send({ dryRun: false })
+      expect(result.status).toBe(500)
+      expect(fetchMock).not.toHaveBeenCalled()
+      const deliveries = await request(app).get('/api/ops/webhooks/deliveries').set('Authorization', `Bearer ${token}`)
+      const delivery = deliveries.body.deliveries.find((item) => item.hookId === hook.body.hook.id)
+      expect(delivery.status).toBe('pending')
+      expect(delivery.attempts).toBe(0)
+    } finally {
+      fetchMock.mockRestore()
+      config.state.filePath = previousPath
+      config.webhooks.allowedOrigins = previousOrigins
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('blocks unapproved destinations without dispatching or consuming jobs', async () => {
+    const owner = Wallet.createRandom()
+    const token = await loginWallet(owner)
+    const hook = await request(app).post('/api/extensions/hooks').set('Authorization', `Bearer ${token}`)
+      .send({ event: 'reputation.event.created', callbackUrl: 'http://127.0.0.1:9/hook' })
+    expect(hook.status).toBe(200)
+    await request(app).post('/api/reputation/events').set('Authorization', `Bearer ${token}`)
+      .send({ wallet: owner.address, outcome: 'completed', paidMinutes: 1 })
+    const originalOrigins = config.webhooks.allowedOrigins
+    config.webhooks.allowedOrigins = []
+    const fetchMock = vi.spyOn(undici, 'fetch')
+    try {
+      const before = await request(app).get('/api/ops/webhooks/deliveries').set('Authorization', `Bearer ${token}`)
+      const original = before.body.deliveries.find((item) => item.hookId === hook.body.hook.id)
+      const result = await request(app).post('/api/ops/webhooks/process').set('Authorization', `Bearer ${token}`).send({ dryRun: false })
+      expect(result.status).toBe(200)
+      expect(result.body.processed).toBe(0)
+      expect(result.body.blocked).toBe(1)
+      expect(result.body.results.find((item) => item.id === original.id)).toMatchObject({ status: 'blocked', error: 'webhook_origin_not_allowed' })
+      expect(fetchMock).not.toHaveBeenCalled()
+      const after = await request(app).get('/api/ops/webhooks/deliveries').set('Authorization', `Bearer ${token}`)
+      expect(after.body.deliveries.find((item) => item.id === original.id)).toEqual(original)
+    } finally {
+      config.webhooks.allowedOrigins = originalOrigins
+      fetchMock.mockRestore()
+    }
+  })
+
+  it('blocks an approved loopback destination before it can redirect', async () => {
+    let redirectedRequests = 0
+    const target = http.createServer((req, res) => { redirectedRequests += 1; res.end('ok') })
+    const redirector = http.createServer((req, res) => {
+      res.writeHead(307, { location: `http://127.0.0.1:${target.address().port}/private` })
+      res.end()
+    })
+    await new Promise((resolve) => target.listen(0, '127.0.0.1', resolve))
+    await new Promise((resolve) => redirector.listen(0, '127.0.0.1', resolve))
+    const previousOrigins = config.webhooks.allowedOrigins
+    const previousPath = config.state.filePath
+    const dir = await fs.mkdtemp('/tmp/paytray-webhook-')
+    config.webhooks.allowedOrigins = [`http://127.0.0.1:${redirector.address().port}`]
+    config.state.filePath = `${dir}/state.json`
+    try {
+      const owner = Wallet.createRandom()
+      const token = await loginWallet(owner)
+      const hook = await request(app).post('/api/extensions/hooks').set('Authorization', `Bearer ${token}`)
+        .send({ event: 'reputation.event.created', callbackUrl: `${config.webhooks.allowedOrigins[0]}/hook` })
+      expect(hook.status).toBe(200)
+      await request(app).post('/api/reputation/events').set('Authorization', `Bearer ${token}`)
+        .send({ wallet: owner.address, outcome: 'completed', paidMinutes: 1 })
+      const response = await request(app).post('/api/ops/webhooks/process').set('Authorization', `Bearer ${token}`).send({ dryRun: false })
+      expect(response.status).toBe(200)
+      expect(response.body.results.some((item) => item.error === 'webhook_address_not_public_ipv4')).toBe(true)
+      expect(redirectedRequests).toBe(0)
+    } finally {
+      config.webhooks.allowedOrigins = previousOrigins
+      config.state.filePath = previousPath
+      await Promise.all([new Promise((resolve) => redirector.close(resolve)), new Promise((resolve) => target.close(resolve))])
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('enforces configured address ranges for literals and DNS before sending', async () => {
+    const owner = Wallet.createRandom()
+    const token = await loginWallet(owner)
+    const previousOrigins = config.webhooks.allowedOrigins
+    const previousCidrs = config.webhooks.allowedIPv4Cidrs
+    config.webhooks.allowedOrigins = ['http://1.1.1.1', 'http://rebind.example']
+    config.webhooks.allowedIPv4Cidrs = '8.8.8.0/24'
+    const spy = vi.spyOn(dns, 'lookup').mockImplementation((host, options, callback) => {
+      callback(null, [{ address: '1.1.1.1', family: 4 }])
+    })
+    try {
+      for (const callbackUrl of ['http://1.1.1.1/hook', 'http://rebind.example/hook']) {
+        expect((await request(app).post('/api/extensions/hooks').set('Authorization', `Bearer ${token}`)
+          .send({ event: 'reputation.event.created', callbackUrl })).status).toBe(200)
+      }
+      expect((await request(app).post('/api/reputation/events').set('Authorization', `Bearer ${token}`)
+        .send({ wallet: owner.address, outcome: 'completed' })).status).toBe(200)
+      const response = await request(app).post('/api/ops/webhooks/process').set('Authorization', `Bearer ${token}`)
+        .send({ dryRun: false })
+      expect(response.status).toBe(200)
+      expect(response.body.results).toHaveLength(2)
+      expect(response.body.results[0]).toMatchObject({ status: 'blocked', error: 'webhook_address_not_allowed' })
+      expect(response.body.results[1]).toMatchObject({ status: 'dead', error: 'webhook_dns_address_not_allowed' })
+      expect(spy).toHaveBeenCalledTimes(1)
+      const deliveries = await request(app).get('/api/ops/webhooks/deliveries').set('Authorization', `Bearer ${token}`)
+      expect(deliveries.body.deliveries.map(({ status, attempts }) => ({ status, attempts }))).toEqual([
+        { status: 'pending', attempts: 0 }, { status: 'dead', attempts: 1 }
+      ])
+    } finally {
+      spy.mockRestore()
+      config.webhooks.allowedOrigins = previousOrigins
+      config.webhooks.allowedIPv4Cidrs = previousCidrs
+    }
+  })
+
+  it('records a DNS rebinding rejection instead of sending to an internal address', async () => {
+    const owner = Wallet.createRandom()
+    const token = await loginWallet(owner)
+    const hook = await request(app).post('/api/extensions/hooks').set('Authorization', `Bearer ${token}`)
+      .send({ event: 'reputation.event.created', callbackUrl: 'http://rebind.example/hook' })
+    expect(hook.status).toBe(200)
+    await request(app).post('/api/reputation/events').set('Authorization', `Bearer ${token}`)
+      .send({ wallet: owner.address, outcome: 'completed', paidMinutes: 1 })
+    const previousOrigins = config.webhooks.allowedOrigins
+    config.webhooks.allowedOrigins = ['http://rebind.example']
+    const spy = vi.spyOn(dns, 'lookup').mockImplementation((host, options, callback) => {
+      callback(null, [{ address: '169.254.169.254', family: 4 }])
+    })
+    try {
+      const response = await request(app).post('/api/ops/webhooks/process').set('Authorization', `Bearer ${token}`)
+        .send({ dryRun: false })
+      expect(response.status).toBe(200)
+      expect(response.body.results).toHaveLength(1)
+      expect(response.body.results[0]).toMatchObject({ status: 'dead', error: 'webhook_dns_non_public_or_empty' })
+      expect(spy).toHaveBeenCalledTimes(1)
+      const deliveries = await request(app).get('/api/ops/webhooks/deliveries').set('Authorization', `Bearer ${token}`)
+      expect(deliveries.body.deliveries.find((item) => item.hookId === hook.body.hook.id)).toMatchObject({
+        status: 'dead', attempts: 1, lastError: 'webhook_dns_non_public_or_empty'
+      })
+    } finally {
+      spy.mockRestore()
+      config.webhooks.allowedOrigins = previousOrigins
+    }
+  })
+
+  it('paginates bounded webhook previews without losing blocked deliveries', async () => {
+    const owner = Wallet.createRandom()
+    const token = await loginWallet(owner)
+    const hook = await request(app).post('/api/extensions/hooks').set('Authorization', `Bearer ${token}`)
+      .send({ event: 'reputation.event.created', callbackUrl: 'https://example.com/hook' })
+    expect(hook.status).toBe(200)
+    for (let i = 0; i < 3; i += 1) {
+      expect((await request(app).post('/api/reputation/events').set('Authorization', `Bearer ${token}`)
+        .send({ wallet: owner.address, outcome: 'completed', paidMinutes: 1 })).status).toBe(200)
+    }
+    const process = (body) => request(app).post('/api/ops/webhooks/process').set('Authorization', `Bearer ${token}`).send(body)
+    const first = await process({ limit: 2 })
+    expect(first.status).toBe(200)
+    expect(first.body.results).toHaveLength(2)
+    expect(first.body.nextCursor).toBe(first.body.results[1].id)
+    const second = await process({ limit: 2, cursor: first.body.nextCursor })
+    expect(second.body.results).toHaveLength(1)
+    expect(second.body.nextCursor).toBeNull()
+    expect(new Set([...first.body.results, ...second.body.results].map((item) => item.id)).size).toBe(3)
+    const originalOrigins = config.webhooks.allowedOrigins
+    config.webhooks.allowedOrigins = []
+    try {
+      const blocked = await process({ dryRun: false, limit: 2 })
+      expect(blocked.body.blocked).toBe(2)
+      const next = await process({ dryRun: false, limit: 2, cursor: blocked.body.nextCursor })
+      expect(next.body.blocked).toBe(1)
+      expect(next.body.nextCursor).toBeNull()
+      const list = await request(app).get('/api/ops/webhooks/deliveries').set('Authorization', `Bearer ${token}`)
+      expect(list.body.deliveries.filter((item) => item.hookId === hook.body.hook.id).every((item) => item.status === 'pending')).toBe(true)
+    } finally {
+      config.webhooks.allowedOrigins = originalOrigins
+    }
+    for (const body of [{ limit: 0 }, { limit: 101 }, { limit: 1.5 }, { limit: '2' }, { cursor: '-1' }, { cursor: 1 }, { cursor: '9007199254740992' }]) {
+      expect((await process(body)).status).toBe(400)
+    }
+  })
+
+  it('blocks new deliveries while their producer snapshot is in flight, then permits dispatch', async () => {
+    const owner = Wallet.createRandom()
+    const token = await loginWallet(owner)
+    for (let i = 0; i < 2; i++) {
+      const hook = await request(app).post('/api/extensions/hooks').set('Authorization', `Bearer ${token}`)
+        .send({ event: 'reputation.event.created', callbackUrl: 'https://example.com/hook' })
+      expect(hook.status).toBe(200)
+    }
+    const previousPath = config.state.filePath
+    const previousOrigins = config.webhooks.allowedOrigins
+    const dir = await fs.mkdtemp('/tmp/paytray-producer-race-')
+    config.state.filePath = `${dir}/state.json`
+    config.webhooks.allowedOrigins = ['https://example.com']
+    let release
+    let started
+    const gate = new Promise((resolve) => { release = resolve })
+    const began = new Promise((resolve) => { started = resolve })
+    const rename = fs.rename.bind(fs)
+    const renameSpy = vi.spyOn(fs, 'rename').mockImplementationOnce(async (...args) => {
+      started()
+      await gate
+      return rename(...args)
+    })
+    const fetchMock = vi.spyOn(undici, 'fetch').mockResolvedValue({ ok: true })
+    const process = () => request(app).post('/api/ops/webhooks/process').set('Authorization', `Bearer ${token}`)
+      .send({ dryRun: false })
+    let producer
+    try {
+      producer = request(app).post('/api/reputation/events').set('Authorization', `Bearer ${token}`)
+        .send({ wallet: owner.address, outcome: 'completed' }).then((response) => response)
+      await began
+      const during = await process()
+      expect(during.status).toBe(200)
+      expect(during.body.processed).toBe(0)
+      expect(fetchMock).not.toHaveBeenCalled()
+      const preview = await request(app).post('/api/ops/webhooks/process').set('Authorization', `Bearer ${token}`).send({})
+      expect(preview.body.processed).toBe(0)
+      const list = await request(app).get('/api/ops/webhooks/deliveries').set('Authorization', `Bearer ${token}`)
+      expect(list.body.deliveries).toHaveLength(2)
+      const retry = await request(app).post(`/api/ops/webhooks/deliveries/${list.body.deliveries[0].id}/retry`)
+        .set('Authorization', `Bearer ${token}`).send({})
+      expect(retry.status).toBe(409)
+      release()
+      expect((await producer).status).toBe(200)
+      const after = await process()
+      expect(after.status).toBe(200)
+      expect(after.body.processed).toBe(2)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    } finally {
+      release()
+      if (producer) await producer
+      renameSpy.mockRestore()
+      fetchMock.mockRestore()
+      config.state.filePath = previousPath
+      config.webhooks.allowedOrigins = previousOrigins
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('quarantines the entire delivery batch after a producer snapshot fails', async () => {
+    const owner = Wallet.createRandom()
+    const token = await loginWallet(owner)
+    for (let i = 0; i < 2; i++) {
+      expect((await request(app).post('/api/extensions/hooks').set('Authorization', `Bearer ${token}`)
+        .send({ event: 'reputation.event.created', callbackUrl: 'https://example.com/hook' })).status).toBe(200)
+    }
+    const previousPath = config.state.filePath
+    const previousOrigins = config.webhooks.allowedOrigins
+    const dir = await fs.mkdtemp('/tmp/paytray-producer-failure-')
+    config.state.filePath = `${dir}/state.json`
+    config.webhooks.allowedOrigins = ['https://example.com']
+    const renameSpy = vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('producer save failed'))
+    const fetchMock = vi.spyOn(undici, 'fetch').mockResolvedValue({ ok: true })
+    try {
+      const response = await request(app).post('/api/reputation/events').set('Authorization', `Bearer ${token}`)
+        .send({ wallet: owner.address, outcome: 'completed' })
+      expect(response.status).toBe(500)
+      const list = await request(app).get('/api/ops/webhooks/deliveries').set('Authorization', `Bearer ${token}`)
+      expect(list.body.deliveries).toHaveLength(2)
+      for (const delivery of list.body.deliveries) {
+        expect(delivery).toMatchObject({ status: 'dead', attempts: 0, lastError: 'producer_persistence_failed_outcome_unknown' })
+      }
+      const process = () => request(app).post('/api/ops/webhooks/process').set('Authorization', `Bearer ${token}`)
+        .send({ dryRun: false })
+      expect((await process()).body.processed).toBe(0)
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect((await request(app).post('/api/ops/state/persist').set('Authorization', `Bearer ${token}`).send({})).status).toBe(200)
+      const snapshot = JSON.parse(await fs.readFile(config.state.filePath, 'utf8'))
+      for (const delivery of list.body.deliveries) {
+        expect(snapshot.webhookDeliveries.find(([id]) => id === delivery.id)[1].status).toBe('dead')
+      }
+      const retry = await request(app).post(`/api/ops/webhooks/deliveries/${list.body.deliveries[0].id}/retry`)
+        .set('Authorization', `Bearer ${token}`).send({})
+      expect(retry.status).toBe(200)
+      expect((await process()).body.processed).toBe(1)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+    } finally {
+      renameSpy.mockRestore()
+      fetchMock.mockRestore()
+      config.state.filePath = previousPath
+      config.webhooks.allowedOrigins = previousOrigins
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps staged deliveries blocked until their ready snapshot is saved', async () => {
+    const owner = Wallet.createRandom()
+    const token = await loginWallet(owner)
+    const hook = await request(app).post('/api/extensions/hooks').set('Authorization', `Bearer ${token}`)
+      .send({ event: 'reputation.event.created', callbackUrl: 'https://example.com/hook' })
+    expect(hook.status).toBe(200)
+    const previousPath = config.state.filePath
+    const previousOrigins = config.webhooks.allowedOrigins
+    const dir = await fs.mkdtemp('/tmp/paytray-producer-stage-')
+    config.state.filePath = `${dir}/state.json`
+    config.webhooks.allowedOrigins = ['https://example.com']
+    let release
+    let started
+    const gate = new Promise((resolve) => { release = resolve })
+    const began = new Promise((resolve) => { started = resolve })
+    const rename = fs.rename.bind(fs)
+    const renameSpy = vi.spyOn(fs, 'rename').mockImplementationOnce(rename).mockImplementationOnce(async (...args) => {
+      started()
+      await gate
+      return rename(...args)
+    })
+    const fetchMock = vi.spyOn(undici, 'fetch').mockResolvedValue({ ok: true })
+    let producer
+    try {
+      producer = request(app).post('/api/reputation/events').set('Authorization', `Bearer ${token}`)
+        .send({ wallet: owner.address, outcome: 'completed' }).then((response) => response)
+      await began
+      const staged = JSON.parse(await fs.readFile(config.state.filePath, 'utf8'))
+      expect(staged.webhookDeliveries.find(([, delivery]) => delivery.hookId === hook.body.hook.id)[1].status)
+        .toBe('producer_pending')
+      const during = await request(app).post('/api/ops/webhooks/process').set('Authorization', `Bearer ${token}`)
+        .send({ dryRun: false })
+      expect(during.body.processed).toBe(0)
+      expect(fetchMock).not.toHaveBeenCalled()
+      release()
+      expect((await producer).status).toBe(200)
+      const ready = JSON.parse(await fs.readFile(config.state.filePath, 'utf8'))
+      expect(ready.webhookDeliveries.find(([, delivery]) => delivery.hookId === hook.body.hook.id)[1].status)
+        .toBe('pending')
+      const after = await request(app).post('/api/ops/webhooks/process').set('Authorization', `Bearer ${token}`)
+        .send({ dryRun: false })
+      expect(after.body.processed).toBe(1)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+    } finally {
+      release()
+      if (producer) await producer
+      renameSpy.mockRestore()
+      fetchMock.mockRestore()
+      config.state.filePath = previousPath
+      config.webhooks.allowedOrigins = previousOrigins
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('quarantines failed readiness writes while preserving their ambiguous disk outcomes', async () => {
+    const owner = Wallet.createRandom()
+    const token = await loginWallet(owner)
+    const hook = await request(app).post('/api/extensions/hooks').set('Authorization', `Bearer ${token}`)
+      .send({ event: 'reputation.event.created', callbackUrl: 'https://example.com/hook' })
+    expect(hook.status).toBe(200)
+    const previousPath = config.state.filePath
+    const dir = await fs.mkdtemp('/tmp/paytray-producer-ready-failure-')
+    config.state.filePath = `${dir}/state.json`
+    const rename = fs.rename.bind(fs)
+    try {
+      for (const replaceFirst of [false, true]) {
+        const renameSpy = vi.spyOn(fs, 'rename').mockImplementationOnce(rename).mockImplementationOnce(async (...args) => {
+          if (replaceFirst) await rename(...args)
+          throw new Error('simulated readiness write failure')
+        })
+        try {
+          const response = await request(app).post('/api/reputation/events').set('Authorization', `Bearer ${token}`)
+            .send({ wallet: owner.address, outcome: 'completed' })
+          expect(response.status).toBe(500)
+          const list = await request(app).get('/api/ops/webhooks/deliveries').set('Authorization', `Bearer ${token}`)
+          const delivery = list.body.deliveries.filter((item) => item.hookId === hook.body.hook.id).at(-1)
+          expect(delivery).toMatchObject({ status: 'dead', lastError: 'producer_persistence_failed_outcome_unknown' })
+          const snapshot = JSON.parse(await fs.readFile(config.state.filePath, 'utf8'))
+          expect(snapshot.webhookDeliveries.find(([id]) => id === delivery.id)[1].status)
+            .toBe(replaceFirst ? 'pending' : 'producer_pending')
+        } finally {
+          renameSpy.mockRestore()
+        }
+      }
+    } finally {
+      config.state.filePath = previousPath
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps producer failures quarantined in memory even if replacement already reached disk', async () => {
+    const owner = Wallet.createRandom()
+    const token = await loginWallet(owner)
+    const hook = await request(app).post('/api/extensions/hooks').set('Authorization', `Bearer ${token}`)
+      .send({ event: 'reputation.event.created', callbackUrl: 'https://example.com/hook' })
+    expect(hook.status).toBe(200)
+    const previousPath = config.state.filePath
+    const dir = await fs.mkdtemp('/tmp/paytray-producer-ambiguous-')
+    config.state.filePath = `${dir}/state.json`
+    const rename = fs.rename.bind(fs)
+    const renameSpy = vi.spyOn(fs, 'rename').mockImplementationOnce(async (...args) => {
+      await rename(...args)
+      throw new Error('simulated failure after replacement')
+    })
+    try {
+      const response = await request(app).post('/api/reputation/events').set('Authorization', `Bearer ${token}`)
+        .send({ wallet: owner.address, outcome: 'completed' })
+      expect(response.status).toBe(500)
+      const list = await request(app).get('/api/ops/webhooks/deliveries').set('Authorization', `Bearer ${token}`)
+      const delivery = list.body.deliveries.find((item) => item.hookId === hook.body.hook.id)
+      expect(delivery).toMatchObject({ status: 'dead', lastError: 'producer_persistence_failed_outcome_unknown' })
+      const snapshot = JSON.parse(await fs.readFile(config.state.filePath, 'utf8'))
+      expect(snapshot.webhookDeliveries.find(([id]) => id === delivery.id)[1].status).toBe('producer_pending')
+      expect((await request(app).post('/api/ops/state/persist').set('Authorization', `Bearer ${token}`).send({})).status).toBe(200)
+      const reconciled = JSON.parse(await fs.readFile(config.state.filePath, 'utf8'))
+      expect(reconciled.webhookDeliveries.find(([id]) => id === delivery.id)[1].status).toBe('dead')
+    } finally {
+      renameSpy.mockRestore()
+      config.state.filePath = previousPath
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('persists an unknown in-flight outcome when saving the completed result fails', async () => {
+    const owner = Wallet.createRandom()
+    const token = await loginWallet(owner)
+    const hook = await request(app).post('/api/extensions/hooks').set('Authorization', `Bearer ${token}`)
+      .send({ event: 'reputation.event.created', callbackUrl: 'https://example.com/hook' })
+    expect(hook.status).toBe(200)
+    await request(app).post('/api/reputation/events').set('Authorization', `Bearer ${token}`)
+      .send({ wallet: owner.address, outcome: 'completed', paidMinutes: 1 })
+    const originalPath = config.state.filePath
+    const originalOrigins = config.webhooks.allowedOrigins
+    const dir = await fs.mkdtemp('/tmp/paytray-webhook-result-')
+    config.state.filePath = `${dir}/state.json`
+    config.webhooks.allowedOrigins = ['https://example.com']
+    const fetchMock = vi.spyOn(undici, 'fetch').mockResolvedValue({ ok: true })
+    const rename = fs.rename.bind(fs)
+    const renameSpy = vi.spyOn(fs, 'rename').mockImplementationOnce(rename).mockRejectedValueOnce(new Error('result save failed'))
+    try {
+      const response = await request(app).post('/api/ops/webhooks/process').set('Authorization', `Bearer ${token}`).send({ dryRun: false })
+      expect(response.status).toBe(500)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const snapshot = JSON.parse(await fs.readFile(config.state.filePath, 'utf8'))
+      expect(snapshot.webhookDeliveries.find(([, item]) => item.hookId === hook.body.hook.id)[1].status).toBe('processing')
+      const deliveries = await request(app).get('/api/ops/webhooks/deliveries').set('Authorization', `Bearer ${token}`)
+      expect(deliveries.body.deliveries.find((item) => item.hookId === hook.body.hook.id)).toMatchObject({
+        status: 'dead', lastError: 'delivery_result_persistence_failed_outcome_unknown'
+      })
+      const again = await request(app).post('/api/ops/webhooks/process').set('Authorization', `Bearer ${token}`).send({ dryRun: false })
+      expect(again.body.processed).toBe(0)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+    } finally {
+      renameSpy.mockRestore()
+      fetchMock.mockRestore()
+      config.state.filePath = originalPath
+      config.webhooks.allowedOrigins = originalOrigins
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('quarantines uncertain sends and prevents retry until the outcome is persisted', async () => {
+    const owner = Wallet.createRandom()
+    const token = await loginWallet(owner)
+    const hook = await request(app).post('/api/extensions/hooks').set('Authorization', `Bearer ${token}`)
+      .send({ event: 'reputation.event.created', callbackUrl: 'https://example.com/hook' })
+    expect(hook.status).toBe(200)
+    await request(app).post('/api/reputation/events').set('Authorization', `Bearer ${token}`)
+      .send({ wallet: owner.address, outcome: 'completed', paidMinutes: 1 })
+    const list = await request(app).get('/api/ops/webhooks/deliveries').set('Authorization', `Bearer ${token}`)
+    const delivery = list.body.deliveries.find((item) => item.hookId === hook.body.hook.id)
+    const previousPath = config.state.filePath
+    const previousOrigins = config.webhooks.allowedOrigins
+    const dir = await fs.mkdtemp('/tmp/paytray-webhook-race-')
+    config.state.filePath = `${dir}/state.json`
+    config.webhooks.allowedOrigins = ['https://example.com']
+    let release
+    let started
+    const gate = new Promise((resolve) => { release = resolve })
+    const began = new Promise((resolve) => { started = resolve })
+    const rename = fs.rename.bind(fs)
+    const renameSpy = vi.spyOn(fs, 'rename').mockImplementationOnce(rename).mockImplementationOnce(async (...args) => {
+      started()
+      await gate
+      return rename(...args)
+    })
+    const fetchMock = vi.spyOn(undici, 'fetch').mockResolvedValueOnce({ ok: false, status: 503 }).mockResolvedValue({ ok: true })
+    const process = () => request(app).post('/api/ops/webhooks/process').set('Authorization', `Bearer ${token}`).send({ dryRun: false })
+    const retry = () => request(app).post(`/api/ops/webhooks/deliveries/${delivery.id}/retry`).set('Authorization', `Bearer ${token}`).send({})
+    let first
+    try {
+      first = process().then((response) => response)
+      await began
+      expect((await process()).body.processed).toBe(0)
+      expect((await retry()).status).toBe(409)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      release()
+      expect((await first).body.results).toContainEqual({ id: delivery.id, status: 'dead', error: 'webhook_http_503' })
+      expect((await process()).body.processed).toBe(0)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect((await retry()).body.delivery.status).toBe('pending')
+      expect((await process()).body.results).toContainEqual({ id: delivery.id, status: 'delivered' })
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    } finally {
+      release()
+      if (first) await first
+      renameSpy.mockRestore()
+      fetchMock.mockRestore()
+      config.state.filePath = previousPath
+      config.webhooks.allowedOrigins = previousOrigins
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('guards and persists retries, restoring quarantine on a save failure', async () => {
+    const owner = Wallet.createRandom()
+    const token = await loginWallet(owner)
+    const hook = await request(app).post('/api/extensions/hooks').set('Authorization', `Bearer ${token}`)
+      .send({ event: 'reputation.event.created', callbackUrl: 'https://example.com/hook' })
+    await request(app).post('/api/reputation/events').set('Authorization', `Bearer ${token}`)
+      .send({ wallet: owner.address, outcome: 'completed', paidMinutes: 1 })
+    const previousPath = config.state.filePath
+    const previousOrigins = config.webhooks.allowedOrigins
+    const dir = await fs.mkdtemp('/tmp/paytray-webhook-retry-')
+    config.state.filePath = `${dir}/state.json`
+    config.webhooks.allowedOrigins = ['https://example.com']
+    const fetchMock = vi.spyOn(undici, 'fetch').mockResolvedValue({ ok: false, status: 503 })
+    const process = () => request(app).post('/api/ops/webhooks/process').set('Authorization', `Bearer ${token}`).send({ dryRun: false })
+    let release
+    let pendingRetry
+    let renameSpy
+    let openSpy
+    try {
+      expect((await process()).status).toBe(200)
+      const list = await request(app).get('/api/ops/webhooks/deliveries').set('Authorization', `Bearer ${token}`)
+      const dead = list.body.deliveries.find((item) => item.hookId === hook.body.hook.id)
+      expect(dead.status).toBe('dead')
+      const retry = () => request(app).post(`/api/ops/webhooks/deliveries/${dead.id}/retry`).set('Authorization', `Bearer ${token}`).send({})
+      renameSpy = vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('retry save failed'))
+      expect((await retry()).status).toBe(500)
+      const afterFailure = await request(app).get('/api/ops/webhooks/deliveries').set('Authorization', `Bearer ${token}`)
+      expect(afterFailure.body.deliveries.find((item) => item.id === dead.id)).toMatchObject({
+        status: 'dead', attempts: dead.attempts, lastError: dead.lastError
+      })
+      expect((await process()).body.processed).toBe(0)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      renameSpy.mockRestore()
+
+      const open = fs.open.bind(fs)
+      openSpy = vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+        const handle = await open(...args)
+        if (args[0] !== dir || args[1] !== 'r') return handle
+        return { sync: async () => { throw new Error('directory sync failed') }, close: () => handle.close() }
+      })
+      expect((await retry()).status).toBe(500)
+      const afterSyncFailure = await request(app).get('/api/ops/webhooks/deliveries').set('Authorization', `Bearer ${token}`)
+      expect(afterSyncFailure.body.deliveries.find((item) => item.id === dead.id).status).toBe('dead')
+      const ambiguousSnapshot = JSON.parse(await fs.readFile(config.state.filePath, 'utf8'))
+      expect(ambiguousSnapshot.webhookDeliveries.find(([id]) => id === dead.id)[1].status).toBe('pending')
+      expect((await process()).body.processed).toBe(0)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      openSpy.mockRestore()
+
+      let started
+      const gate = new Promise((resolve) => { release = resolve })
+      const began = new Promise((resolve) => { started = resolve })
+      const rename = fs.rename.bind(fs)
+      renameSpy = vi.spyOn(fs, 'rename').mockImplementationOnce(async (...args) => {
+        started()
+        await gate
+        return rename(...args)
+      })
+      pendingRetry = retry().then((response) => response)
+      await began
+      expect((await process()).body.processed).toBe(0)
+      expect((await retry()).status).toBe(409)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      release()
+      expect((await pendingRetry).status).toBe(200)
+      const snapshot = JSON.parse(await fs.readFile(config.state.filePath, 'utf8'))
+      expect(snapshot.webhookDeliveries.find(([id]) => id === dead.id)[1]).toMatchObject({
+        status: 'pending', attempts: 0, lastError: null
+      })
+    } finally {
+      if (release) release()
+      if (pendingRetry) await pendingRetry
+      if (renameSpy) renameSpy.mockRestore()
+      if (openSpy) openSpy.mockRestore()
+      fetchMock.mockRestore()
+      config.state.filePath = previousPath
+      config.webhooks.allowedOrigins = previousOrigins
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('continues past blocked jobs to dispatch allowed jobs without exposing another owner', async () => {
+    const owner = Wallet.createRandom()
+    const token = await loginWallet(owner)
+    const otherToken = await loginWallet(Wallet.createRandom())
+    for (const callbackUrl of ['https://blocked.example/hook', 'https://allowed.example/hook']) {
+      expect((await request(app).post('/api/extensions/hooks').set('Authorization', `Bearer ${token}`)
+        .send({ event: 'reputation.event.created', callbackUrl })).status).toBe(200)
+    }
+    await request(app).post('/api/reputation/events').set('Authorization', `Bearer ${token}`)
+      .send({ wallet: owner.address, outcome: 'completed', paidMinutes: 1 })
+    const originalOrigins = config.webhooks.allowedOrigins
+    config.webhooks.allowedOrigins = ['https://allowed.example']
+    const fetchMock = vi.spyOn(undici, 'fetch').mockResolvedValue({ ok: true })
+    try {
+      const process = (auth, body) => request(app).post('/api/ops/webhooks/process').set('Authorization', `Bearer ${auth}`).send(body)
+      const first = await process(token, { dryRun: false, limit: 1 })
+      expect(first.body.blocked).toBe(1)
+      expect(first.body.nextCursor).toBe(first.body.results[0].id)
+      const foreign = await process(otherToken, { cursor: first.body.nextCursor })
+      expect(foreign.body.results).toEqual([])
+      const second = await process(token, { dryRun: false, limit: 1, cursor: first.body.nextCursor })
+      expect(second.body.results[0].status).toBe('delivered')
+      expect(second.body.nextCursor).toBeNull()
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(fetchMock.mock.calls[0][0]).toBe('https://allowed.example/hook')
+    } finally {
+      fetchMock.mockRestore()
+      config.webhooks.allowedOrigins = originalOrigins
     }
   })
 
@@ -1321,20 +2191,48 @@ describe('PayTray backend skeleton', () => {
     expect(retryResponse.body.job.attempts).toBe(0)
   })
 
+  it('bounds queue processing and continues without exposing another owner', async () => {
+    const token = await loginWallet(Wallet.createRandom())
+    const outsiderToken = await loginWallet(Wallet.createRandom())
+    const create = (type) => request(app).post('/api/ops/queue/jobs')
+      .set('Authorization', `Bearer ${token}`).send({ type, payload: { streamId: 'missing' }, maxAttempts: 1 })
+    const ids = []
+    for (const type of ['unknown_type', 'reconcile_stream', 'reconcile_stream']) {
+      const response = await create(type)
+      expect(response.status).toBe(200)
+      ids.push(response.body.job.id)
+    }
+    const process = (auth, body) => request(app).post('/api/ops/queue/process').set('Authorization', `Bearer ${auth}`).send(body)
+    const first = await process(token, { limit: 2 })
+    expect(first.body.results.map((item) => item.id)).toEqual(ids.slice(0, 2))
+    expect(first.body.results[0]).toMatchObject({ status: 'dead', error: 'unsupported_job_type' })
+    expect(first.body.nextCursor).toBe(ids[1])
+    expect((await process(outsiderToken, { cursor: first.body.nextCursor })).body.results).toEqual([])
+    const second = await process(token, { limit: 2, cursor: first.body.nextCursor })
+    expect(second.body.results.map((item) => item.id)).toEqual(ids.slice(2))
+    expect(second.body.nextCursor).toBeNull()
+    for (const body of [{ limit: 0 }, { limit: 101 }, { limit: '2' }, { cursor: '0' }, { cursor: 1 }]) {
+      expect((await process(token, body)).status).toBe(400)
+    }
+  })
+
   it('retries failed webhook deliveries through ops retry endpoint', async () => {
     const owner = new Wallet('0x8ca89dc1aa20496e6bb84d355efd4f53a85fa6d75c3c77f882f9d3c2e7f4f9a1')
     const actor = new Wallet('0x851884dd6d5faf074a976f98b6cc3992e1367b9341ab9ceaa4beca2cc8d7704f')
     const ownerToken = await loginWallet(owner)
     const actorToken = await loginWallet(actor)
     const originalMaxAttempts = config.webhooks.maxAttempts
+    const originalOrigins = config.webhooks.allowedOrigins
 
     try {
       config.webhooks.maxAttempts = 1
+      config.webhooks.allowedOrigins = ['https://example.com']
+      vi.spyOn(undici, 'fetch').mockResolvedValue({ ok: false, status: 503 })
 
       const hookResponse = await request(app)
         .post('/api/extensions/hooks')
         .set('Authorization', `Bearer ${ownerToken}`)
-        .send({ event: 'reputation.event.created', callbackUrl: 'http://127.0.0.1:9/hook' })
+        .send({ event: 'reputation.event.created', callbackUrl: 'https://example.com/hook' })
 
       expect(hookResponse.status).toBe(200)
 
@@ -1376,7 +2274,9 @@ describe('PayTray backend skeleton', () => {
       expect(retryResponse.body.delivery.status).toBe('pending')
       expect(retryResponse.body.delivery.attempts).toBe(0)
     } finally {
+      vi.restoreAllMocks()
       config.webhooks.maxAttempts = originalMaxAttempts
+      config.webhooks.allowedOrigins = originalOrigins
     }
   })
 
@@ -1412,7 +2312,7 @@ describe('PayTray backend skeleton', () => {
       expect(persistResponse.body.path).toBe(stateFilePath)
 
       const persistedState = JSON.parse(await fs.readFile(stateFilePath, 'utf8'))
-      expect(persistedState.version).toBe(1)
+      expect(persistedState.version).toBe(2)
       expect(Array.isArray(persistedState.profiles)).toBe(true)
       expect(persistedState.profiles.some(([wallet]) => wallet === user.address.toLowerCase())).toBe(true)
     } finally {
@@ -1490,6 +2390,85 @@ describe('PayTray backend skeleton', () => {
     expect(closeResponse.body.reputationEvent).toBeDefined()
     expect(closeResponse.body.reputationEvent.outcome).toBe('completed')
     expect(closeResponse.body.reputationEvent.contractId).toBe(contractId)
+  })
+
+  it('records separate immutable participant assertions without training the learner', async () => {
+    const client = Wallet.createRandom()
+    const expert = Wallet.createRandom()
+    const clientToken = await loginWallet(client)
+    const expertToken = await loginWallet(expert)
+    const outsiderToken = await loginWallet(Wallet.createRandom())
+    const create = await request(app).post('/api/contracts').set('Authorization', `Bearer ${clientToken}`)
+      .send({ expertWallet: expert.address, scope: 'advisory', pricingMode: 'fixed', rate: 10 })
+    expect(create.status).toBe(200)
+    const id = create.body.contract.id
+    const path = `/api/contracts/${id}/outcome-assertions`
+    const post = (token, outcome) => request(app).post(path).set('Authorization', `Bearer ${token}`).send({ outcome })
+    expect((await post(clientToken, 'completed')).status).toBe(409)
+    expect((await post(outsiderToken, 'completed')).status).toBe(403)
+    expect((await request(app).get(path).set('Authorization', `Bearer ${outsiderToken}`)).status).toBe(403)
+    expect((await request(app).post(`/api/contracts/${id}/close`).set('Authorization', `Bearer ${clientToken}`)
+      .send({ outcome: 'completed' })).status).toBe(200)
+    expect((await post(clientToken, 'COMPLETED')).status).toBe(400)
+    const before = await request(app).get('/api/intelligence/learning/status').set('Authorization', `Bearer ${clientToken}`)
+    const first = await post(clientToken, 'completed')
+    expect(first.body.assertions).toMatchObject({
+      client: { wallet: client.address.toLowerCase(), outcome: 'completed' },
+      expert: null, agreement: 'incomplete', trusted: false
+    })
+    const replay = await post(clientToken, 'completed')
+    expect(replay.body.created).toBe(false)
+    expect(replay.body.assertions.client.assertedAt).toBe(first.body.assertions.client.assertedAt)
+    expect((await post(clientToken, 'cancelled')).status).toBe(409)
+    const second = await post(expertToken, 'no_show')
+    expect(second.body.assertions).toMatchObject({ agreement: 'disagreed', trusted: false })
+    const after = await request(app).get('/api/intelligence/learning/status').set('Authorization', `Bearer ${clientToken}`)
+    expect(after.body.learning.samples).toBe(before.body.learning.samples)
+
+    const another = await request(app).post('/api/contracts').set('Authorization', `Bearer ${clientToken}`)
+      .send({ expertWallet: expert.address, scope: 'review', pricingMode: 'fixed', rate: 10 })
+    const anotherPath = `/api/contracts/${another.body.contract.id}`
+    await request(app).post(`${anotherPath}/close`).set('Authorization', `Bearer ${clientToken}`).send({ outcome: 'completed' })
+    const assertions = (token) => request(app).post(`${anotherPath}/outcome-assertions`)
+      .set('Authorization', `Bearer ${token}`).send({ outcome: 'completed' })
+    const both = await Promise.all([assertions(clientToken), assertions(expertToken)])
+    expect(both.map((response) => response.status)).toEqual([200, 200])
+    const summary = await request(app).get(`${anotherPath}/outcome-assertions`).set('Authorization', `Bearer ${clientToken}`)
+    expect(summary.body.assertions).toMatchObject({ agreement: 'agreed', trusted: false, trustReason: 'settlement_and_identity_unverified' })
+
+    const self = await request(app).post('/api/contracts').set('Authorization', `Bearer ${clientToken}`)
+      .send({ expertWallet: client.address, scope: 'self', pricingMode: 'fixed', rate: 10 })
+    await request(app).post(`/api/contracts/${self.body.contract.id}/close`).set('Authorization', `Bearer ${clientToken}`)
+      .send({ outcome: 'completed' })
+    expect((await request(app).post(`/api/contracts/${self.body.contract.id}/outcome-assertions`)
+      .set('Authorization', `Bearer ${clientToken}`).send({ outcome: 'completed' })).status).toBe(409)
+  })
+
+  it('returns an error on assertion persistence failure and flushes an identical retry', async () => {
+    const client = Wallet.createRandom()
+    const token = await loginWallet(client)
+    const contract = await request(app).post('/api/contracts').set('Authorization', `Bearer ${token}`)
+      .send({ expertWallet: Wallet.createRandom().address, scope: 'review', pricingMode: 'fixed', rate: 10 })
+    const path = `/api/contracts/${contract.body.contract.id}`
+    await request(app).post(`${path}/close`).set('Authorization', `Bearer ${token}`).send({ outcome: 'completed' })
+    const dir = await fs.mkdtemp('/tmp/paytray-assertion-')
+    const previousPath = config.state.filePath
+    config.state.filePath = `${dir}/state.json`
+    const rename = vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('assertion save failed'))
+    try {
+      const post = () => request(app).post(`${path}/outcome-assertions`).set('Authorization', `Bearer ${token}`).send({ outcome: 'completed' })
+      expect((await post()).status).toBe(500)
+      const retry = await post()
+      expect(retry.status).toBe(200)
+      expect(retry.body.created).toBe(false)
+      const snapshot = JSON.parse(await fs.readFile(config.state.filePath, 'utf8'))
+      const saved = snapshot.engagementContracts.find(([id]) => id === contract.body.contract.id)[1]
+      expect(saved.outcomeAssertions.client).toEqual(retry.body.assertions.client)
+    } finally {
+      rename.mockRestore()
+      config.state.filePath = previousPath
+      await fs.rm(dir, { recursive: true, force: true })
+    }
   })
 
   it('disputes an active engagement contract', async () => {
@@ -1701,44 +2680,46 @@ describe('PayTray backend skeleton', () => {
     expect(afterResponse.body.evaluation.metrics.avgPaidMinutes).toBeGreaterThan(0)
   })
 
-  it('reconciles reflected payment streams to the off-chain ledger', async () => {
+  it('disables ledger reconciliation even for administrators without changing balances', async () => {
     const sender = new Wallet('0x1212121212121212121212121212121212121212121212121212121212121212')
     const recipient = new Wallet('0x1313131313131313131313131313131313131313131313131313131313131313')
-    const senderToken = await loginWallet(sender)
-    const recipientToken = await loginWallet(recipient)
+    const originalAdminWallets = config.auth.adminWallets
+    config.auth.adminWallets = [sender.address.toLowerCase()]
+    try {
+      const senderToken = await loginWallet(sender)
+      const recipientToken = await loginWallet(recipient)
+      const streamResponse = await request(app)
+        .post('/api/payments/streams')
+        .set('Authorization', `Bearer ${senderToken}`)
+        .send({ recipientWallet: recipient.address, token: 'USDC', amount: 50, duration: 3600, chainId: 8453 })
+      expect(streamResponse.status).toBe(200)
+      const streamId = streamResponse.body.stream.id
+      for (const state of ['included', 'reflected']) {
+        const response = await request(app)
+          .post(`/api/payments/streams/${streamId}/confirm`)
+          .set('Authorization', `Bearer ${senderToken}`)
+          .send({ state })
+        expect(response.status).toBe(200)
+      }
 
-    const streamResponse = await request(app)
-      .post('/api/payments/streams')
-      .set('Authorization', `Bearer ${senderToken}`)
-      .send({ recipientWallet: recipient.address, token: 'USDC', amount: 50, duration: 3600, chainId: 8453 })
-
-    expect(streamResponse.status).toBe(200)
-    const streamId = streamResponse.body.stream.id
-
-    await request(app)
-      .post(`/api/payments/streams/${streamId}/confirm`)
-      .set('Authorization', `Bearer ${senderToken}`)
-      .send({ state: 'included', txHash: '0xabc', blockNumber: 100 })
-
-    await request(app)
-      .post(`/api/payments/streams/${streamId}/confirm`)
-      .set('Authorization', `Bearer ${senderToken}`)
-      .send({ state: 'reflected', txHash: '0xabc', blockNumber: 100 })
-
-    const reconcileResponse = await request(app)
-      .post('/api/ops/ledger/reconcile')
-      .set('Authorization', `Bearer ${senderToken}`)
-
-    expect(reconcileResponse.status).toBe(200)
-    expect(reconcileResponse.body.reconciled).toBeGreaterThanOrEqual(1)
-
-    const ledgerResponse = await request(app)
-      .get(`/api/ledger/${recipient.address}`)
-      .set('Authorization', `Bearer ${recipientToken}`)
-
-    expect(ledgerResponse.status).toBe(200)
-    expect(ledgerResponse.body.entries.length).toBeGreaterThan(0)
-    expect(ledgerResponse.body.entries[0].settledBalance).toBeGreaterThan(0)
+      const ledger = () => request(app).get(`/api/ledger/${recipient.address}`).set('Authorization', `Bearer ${recipientToken}`)
+      const before = await ledger()
+      expect(before.status).toBe(200)
+      const anonymous = await request(app).post('/api/ops/ledger/reconcile')
+      expect(anonymous.status).toBe(401)
+      const unauthorized = await request(app).post('/api/ops/ledger/reconcile').set('Authorization', `Bearer ${recipientToken}`)
+      expect(unauthorized.status).toBe(403)
+      for (let i = 0; i < 2; i += 1) {
+        const response = await request(app).post('/api/ops/ledger/reconcile').set('Authorization', `Bearer ${senderToken}`)
+        expect(response.status).toBe(503)
+        expect(response.body.error).toContain('disabled')
+      }
+      const after = await ledger()
+      expect(after.status).toBe(200)
+      expect(after.body.entries).toEqual(before.body.entries)
+    } finally {
+      config.auth.adminWallets = originalAdminWallets
+    }
   })
 
   it('rejects viewing another wallet ledger without admin scope', async () => {
@@ -2072,6 +3053,195 @@ describe('Receipt verification and learning safety', () => {
     }
   })
 
+  it('atomically binds a hash across concurrent confirmations', async () => {
+    const sender = Wallet.createRandom()
+    const recipient = Wallet.createRandom()
+    const token = await loginWallet(sender)
+    let arrivals = 0
+    let release
+    const gate = new Promise((resolve) => { release = resolve })
+    setChainVerifier({
+      verify: async () => {
+        arrivals += 1
+        if (arrivals === 2) release()
+        await gate
+        return { status: 'included', blockHash: '0xabc' }
+      }
+    })
+    try {
+      const first = await settle(sender, recipient, token)
+      const second = await settle(sender, recipient, token)
+      const body = { state: 'included', txHash: `0x${'d'.repeat(64)}` }
+      const confirm = (id) => request(app).post(`/api/payments/streams/${id}/confirm`).set('Authorization', `Bearer ${token}`).send(body)
+      const responses = await Promise.all([confirm(first), confirm(second)])
+      expect(responses.map((response) => response.status).sort()).toEqual([200, 409])
+    } finally {
+      setChainVerifier(null)
+    }
+  })
+
+  it('rejects reflection when the receipt block has changed', async () => {
+    const sender = Wallet.createRandom()
+    const recipient = Wallet.createRandom()
+    const token = await loginWallet(sender)
+    let blockHash = '0xaaa'
+    setChainVerifier({ verify: async () => ({ status: 'confirmed', blockHash }) })
+    try {
+      const streamId = await settle(sender, recipient, token)
+      const url = `/api/payments/streams/${streamId}/confirm`
+      const included = await request(app).post(url).set('Authorization', `Bearer ${token}`).send({ state: 'included', txHash: `0x${'e'.repeat(64)}` })
+      expect(included.status).toBe(200)
+      blockHash = '0xbbb'
+      const reflected = await request(app).post(url).set('Authorization', `Bearer ${token}`).send({ state: 'reflected' })
+      expect(reflected.status).toBe(409)
+      const stream = await request(app).get(`/api/payments/streams/${streamId}`).set('Authorization', `Bearer ${token}`)
+      expect(stream.body.stream.confirmationState).toBe('included')
+    } finally {
+      setChainVerifier(null)
+    }
+  })
+
+  it('rejects a receipt from a non-canonical block before either transition', async () => {
+    const sender = Wallet.createRandom()
+    const token = await loginWallet(sender)
+    const txHash = `0x${'9'.repeat(64)}`
+    const blockHash = `0x${'a'.repeat(64)}`
+    let canonicalHash = `0x${'b'.repeat(64)}`
+    const verifier = new ChainVerifier({
+      getNetwork: async () => ({ chainId: BigInt(config.payments.settlementChainId) }),
+      getTransactionReceipt: async () => ({ status: 1, hash: txHash, blockNumber: 99, blockHash }),
+      getBlockNumber: async () => 101,
+      getBlock: async () => ({ number: 99, hash: canonicalHash })
+    })
+    setChainVerifier(verifier)
+    try {
+      const streamId = await settle(sender, Wallet.createRandom(), token)
+      const url = `/api/payments/streams/${streamId}/confirm`
+      const confirm = (state) => request(app).post(url).set('Authorization', `Bearer ${token}`)
+        .send({ state, txHash })
+      expect((await confirm('included')).status).toBe(409)
+      expect((await request(app).get(`/api/payments/streams/${streamId}`).set('Authorization', `Bearer ${token}`)).body.stream.confirmationState).toBe('submitted')
+      canonicalHash = blockHash
+      expect((await confirm('included')).status).toBe(200)
+      canonicalHash = `0x${'c'.repeat(64)}`
+      expect((await confirm('reflected')).status).toBe(409)
+      const stream = await request(app).get(`/api/payments/streams/${streamId}`).set('Authorization', `Bearer ${token}`)
+      expect(stream.body.stream.confirmationState).toBe('included')
+      expect(stream.body.stream.reflectedAt).toBeNull()
+    } finally {
+      setChainVerifier(null)
+    }
+  })
+
+  it('does not acknowledge confirmation when the transaction binding cannot be saved', async () => {
+    const sender = Wallet.createRandom()
+    const token = await loginWallet(sender)
+    const streamId = await settle(sender, Wallet.createRandom(), token)
+    const txHash = `0x${'8'.repeat(64)}`
+    setChainVerifier(fakeVerifier({ status: 'included' }))
+    const originalPath = config.state.filePath
+    const dir = await fs.mkdtemp('/tmp/paytray-confirm-')
+    config.state.filePath = `${dir}/state.json`
+    const rename = vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('confirmation save failed'))
+    try {
+      const response = await request(app).post(`/api/payments/streams/${streamId}/confirm`)
+        .set('Authorization', `Bearer ${token}`).send({ state: 'included', txHash })
+      expect(response.status).toBe(500)
+      const stream = await request(app).get(`/api/payments/streams/${streamId}`).set('Authorization', `Bearer ${token}`)
+      expect(stream.body.stream).toMatchObject({ confirmationState: 'included', txHash })
+      const persisted = await request(app).post('/api/ops/state/persist').set('Authorization', `Bearer ${token}`).send({})
+      expect(persisted.status).toBe(200)
+      const snapshot = JSON.parse(await fs.readFile(config.state.filePath, 'utf8'))
+      expect(snapshot.paymentStreams.find(([id]) => id === streamId)[1]).toMatchObject({ confirmationState: 'included', txHash })
+    } finally {
+      rename.mockRestore()
+      config.state.filePath = originalPath
+      setChainVerifier(null)
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('passes the stream chain to the verifier', async () => {
+    const sender = Wallet.createRandom()
+    const recipient = Wallet.createRandom()
+    const token = await loginWallet(sender)
+    let expectedChainId
+    setChainVerifier({
+      verify: async (hash, options) => {
+        expectedChainId = options.expectedChainId
+        return { status: 'mismatch', reason: 'unexpected_chain' }
+      }
+    })
+    try {
+      const streamId = await settle(sender, recipient, token)
+      const response = await request(app).post(`/api/payments/streams/${streamId}/confirm`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ state: 'included', txHash: `0x${'f'.repeat(64)}` })
+      expect(response.status).toBe(409)
+      expect(expectedChainId).toBe(config.payments.settlementChainId)
+    } finally {
+      setChainVerifier(null)
+    }
+  })
+
+  it('fails closed when reflecting a legacy inclusion without a recorded transaction', async () => {
+    const sender = Wallet.createRandom()
+    const recipient = Wallet.createRandom()
+    const token = await loginWallet(sender)
+    const streamId = await settle(sender, recipient, token)
+    const url = `/api/payments/streams/${streamId}/confirm`
+    const included = await request(app).post(url).set('Authorization', `Bearer ${token}`).send({ state: 'included' })
+    expect(included.status).toBe(200)
+    setChainVerifier({ verify: async () => ({ status: 'confirmed', blockHash: '0xabc' }) })
+    try {
+      const reflected = await request(app).post(url).set('Authorization', `Bearer ${token}`).send({ state: 'reflected' })
+      expect(reflected.status).toBe(400)
+    } finally {
+      setChainVerifier(null)
+    }
+  })
+
+  it('does not downgrade receipt verification when the RPC disappears', async () => {
+    const sender = Wallet.createRandom()
+    const token = await loginWallet(sender)
+    const streamId = await settle(sender, Wallet.createRandom(), token)
+    const url = `/api/payments/streams/${streamId}/confirm`
+    const txHash = `0x${'7'.repeat(64)}`
+    const confirm = (body) => request(app).post(url).set('Authorization', `Bearer ${token}`).send(body)
+    setChainVerifier(fakeVerifier({ status: 'confirmed' }))
+    try {
+      expect((await confirm({ state: 'included', txHash })).status).toBe(200)
+      expect((await confirm({ state: 'reflected', txHash: `0x${'6'.repeat(64)}` })).status).toBe(409)
+      expect((await confirm({ state: 'reflected', txHash: { hash: txHash } })).status).toBe(400)
+      setChainVerifier(null)
+      const missing = await confirm({ state: 'reflected' })
+      expect(missing.status).toBe(503)
+      expect(missing.body.error).toContain('no RPC')
+      const stream = await request(app).get(`/api/payments/streams/${streamId}`).set('Authorization', `Bearer ${token}`)
+      expect(stream.body.stream).toMatchObject({
+        confirmationState: 'included', txHash, chainVerification: { status: 'confirmed' }
+      })
+      setChainVerifier(fakeVerifier({ status: 'confirmed' }))
+      expect((await confirm({ state: 'reflected', txHash: txHash.toUpperCase().replace('0X', '0x') })).status).toBe(200)
+    } finally {
+      setChainVerifier(null)
+    }
+  })
+
+  it('does not silently ignore a transaction hash when no verifier is configured', async () => {
+    const sender = Wallet.createRandom()
+    const token = await loginWallet(sender)
+    const streamId = await settle(sender, Wallet.createRandom(), token)
+    const url = `/api/payments/streams/${streamId}/confirm`
+    const post = (body) => request(app).post(url).set('Authorization', `Bearer ${token}`).send(body)
+    expect((await post({ state: 'included', txHash: 'invalid' })).status).toBe(400)
+    expect((await post({ state: 'included', txHash: `0x${'5'.repeat(64)}` })).status).toBe(503)
+    const stream = await request(app).get(`/api/payments/streams/${streamId}`).set('Authorization', `Bearer ${token}`)
+    expect(stream.body.stream.confirmationState).toBe('submitted')
+    expect((await post({ state: 'included' })).status).toBe(200)
+    expect((await post({ state: 'reflected' })).status).toBe(200)
+  })
+
   it('does not learn risk from streams confirmed without on-chain verification', async () => {
     const sender = Wallet.createRandom()
     const recipient = Wallet.createRandom()
@@ -2135,6 +3305,39 @@ describe('Adaptive risk, self-review and metrics', () => {
   })
 
   describe('Decision safety boundaries', () => {
+    it('enforces the current admin allowlist for existing and refreshed sessions', async () => {
+      const owner = Wallet.createRandom()
+      const other = Wallet.createRandom()
+      const originalAdmins = config.auth.adminWallets
+      try {
+        config.auth.adminWallets = [owner.address.toLowerCase()]
+        const tokens = await loginTokens(owner)
+        const adminAction = (token) => request(app).post('/api/trust/signals')
+          .set('Authorization', `Bearer ${token}`)
+          .send({ wallet: other.address, type: 'fraud_flag', reason: 'review' })
+        const foreignLedger = (token) => request(app).get(`/api/ledger/${other.address}`)
+          .set('Authorization', `Bearer ${token}`)
+        expect((await adminAction(tokens.accessToken)).status).toBe(200)
+        config.auth.adminWallets = []
+        expect((await adminAction(tokens.accessToken)).status).toBe(403)
+        expect((await foreignLedger(tokens.accessToken)).status).toBe(403)
+        expect((await request(app).get('/api/auth/sessions').set('Authorization', `Bearer ${tokens.accessToken}`)).status).toBe(200)
+        const rotated = await request(app).post('/api/auth/refresh').send({ refreshToken: tokens.refreshToken })
+        expect(rotated.status).toBe(200)
+        const newer = rotated.body.tokens
+        expect((await adminAction(newer.accessToken)).status).toBe(403)
+        config.auth.adminWallets = [owner.address.toLowerCase()]
+        expect((await adminAction(newer.accessToken)).status).toBe(403)
+        const rotatedAgain = await request(app).post('/api/auth/refresh').send({ refreshToken: newer.refreshToken })
+        expect(rotatedAgain.status).toBe(200)
+        expect((await adminAction(rotatedAgain.body.tokens.accessToken)).status).toBe(403)
+        expect((await adminAction(tokens.accessToken)).status).toBe(200)
+        expect((await adminAction(await loginWallet(owner))).status).toBe(200)
+      } finally {
+        config.auth.adminWallets = originalAdmins
+      }
+    })
+
     it('rejects refresh tokens and sessionless tokens on access endpoints', async () => {
       const wallet = Wallet.createRandom()
       const forged = generateTokenPair('user', wallet.address.toLowerCase(), ['ops:*'])
@@ -2161,6 +3364,73 @@ describe('Adaptive risk, self-review and metrics', () => {
       expect((await request(app).post('/api/auth/refresh').send({ refreshToken: second.refreshToken })).status).toBe(401)
     })
 
+    it('retains valid long-lived sessions through reviews and shorter-TTL rotations', async () => {
+      const previousAccessTTL = config.jwt.accessTokenTTL
+      const previousRefreshTTL = config.jwt.refreshTokenTTL
+      let now = Date.now()
+      const start = now
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
+      try {
+        config.jwt.accessTokenTTL = '45d'
+        config.jwt.refreshTokenTTL = '30d'
+        const tokens = await loginTokens(Wallet.createRandom())
+        now = start + 8 * 86400000
+        expect((await request(app).post('/api/intelligence/learning/review')
+          .set('Authorization', `Bearer ${tokens.accessToken}`).send({})).status).toBe(200)
+        config.jwt.accessTokenTTL = '1h'
+        config.jwt.refreshTokenTTL = '1h'
+        const refreshed = await request(app).post('/api/auth/refresh').send({ refreshToken: tokens.refreshToken })
+        expect(refreshed.status).toBe(200)
+        now = start + 10 * 86400000
+        expect((await request(app).post('/api/intelligence/learning/review')
+          .set('Authorization', `Bearer ${tokens.accessToken}`).send({})).status).toBe(200)
+        expect((await request(app).get('/api/ops/slo').set('Authorization', `Bearer ${tokens.accessToken}`)).status).toBe(200)
+      } finally {
+        clock.mockRestore()
+        config.jwt.accessTokenTTL = previousAccessTTL
+        config.jwt.refreshTokenTTL = previousRefreshTTL
+      }
+    })
+
+    it('does not issue login tokens when session persistence fails', async () => {
+      const wallet = Wallet.createRandom()
+      const challenge = await createChallenge(wallet.address)
+      const signature = await wallet.signMessage(challenge.message)
+      const originalPath = config.state.filePath
+      const dir = await fs.mkdtemp('/tmp/paytray-session-')
+      config.state.filePath = dir
+      try {
+        const login = await request(app).post('/api/auth/login').send({
+          wallet: wallet.address, signature, challengeId: challenge.id, message: challenge.message
+        })
+        expect(login.status).toBe(500)
+        expect(login.body.tokens).toBeUndefined()
+      } finally {
+        config.state.filePath = originalPath
+        await fs.rm(dir, { recursive: true, force: true })
+      }
+    })
+
+    it('fails refresh and logout instead of acknowledging failed persistence', async () => {
+      const tokens = await loginTokens(Wallet.createRandom())
+      const originalPath = config.state.filePath
+      const dir = await fs.mkdtemp('/tmp/paytray-session-')
+      config.state.filePath = dir
+      try {
+        const refresh = await request(app).post('/api/auth/refresh').send({ refreshToken: tokens.refreshToken })
+        expect(refresh.status).toBe(500)
+        expect(refresh.body.tokens).toBeUndefined()
+        const logout = await request(app).post('/api/auth/logout').set('Authorization', `Bearer ${tokens.accessToken}`)
+        expect(logout.status).toBe(500)
+        expect(logout.body.success).not.toBe(true)
+        const after = await request(app).get('/api/auth/sessions').set('Authorization', `Bearer ${tokens.accessToken}`)
+        expect(after.status).toBe(401)
+      } finally {
+        config.state.filePath = originalPath
+        await fs.rm(dir, { recursive: true, force: true })
+      }
+    })
+
     it('refresh endpoint rejects access tokens and malformed input', async () => {
       const tokens = await loginTokens(Wallet.createRandom())
       expect((await request(app).post('/api/auth/refresh').send({ refreshToken: tokens.accessToken })).status).toBe(401)
@@ -2182,6 +3452,41 @@ describe('Adaptive risk, self-review and metrics', () => {
       const all = await request(app).post('/api/auth/logout-all').set('Authorization', `Bearer ${b.accessToken}`)
       expect(all.body.revoked).toBeGreaterThanOrEqual(1)
       expect((await request(app).get('/api/ops/slo').set('Authorization', `Bearer ${b.accessToken}`)).status).toBe(401)
+    })
+
+    it('bounds expertise on both profile write routes without changing existing profiles', async () => {
+      const owner = Wallet.createRandom()
+      const token = await loginWallet(owner)
+      const base = { name: 'Bounded Skills', expertise: Array(50).fill('x'.repeat(128)) }
+      const create = (url, body) => request(app).post(url).set('Authorization', `Bearer ${token}`).send(body)
+      expect((await create('/api/profiles', base)).status).toBe(200)
+      expect((await create(`/api/profiles/${owner.address}`, base)).status).toBe(200)
+      for (const url of ['/api/profiles', `/api/profiles/${owner.address}`]) {
+        expect((await create(url, { ...base, expertise: Array(51).fill('rust') })).status).toBe(400)
+        expect((await create(url, { ...base, expertise: ['x'.repeat(129)] })).status).toBe(400)
+      }
+      const profile = await request(app).get(`/api/profiles/${owner.address}`)
+      expect(profile.body.profile.expertise).toEqual(base.expertise)
+    })
+
+    it('validates discovery domain input and keeps lexical matches informational', async () => {
+      const expert = Wallet.createRandom()
+      const expertToken = await loginWallet(expert)
+      const searchToken = await loginWallet(Wallet.createRandom())
+      const profile = await request(app).post('/api/profiles')
+        .set('Authorization', `Bearer ${expertToken}`)
+        .send({ name: 'ML Expert', expertise: ['machine learning'], hourlyRate: 50 })
+      expect(profile.status).toBe(200)
+      const search = (domain) => request(app).post('/api/discovery/search')
+        .set('Authorization', `Bearer ${searchToken}`).send({ domain })
+      const response = await search('ml')
+      expect(response.status).toBe(200)
+      const candidate = response.body.candidates.find((item) => item.profile.wallet === expert.address.toLowerCase())
+      expect(candidate.semanticMatch).toBeGreaterThan(0.9)
+      expect(candidate.scoreBreakdown.skillMatch).toBe(0)
+      expect(candidate.rankScore).toBe(candidate.score)
+      expect((await search('x'.repeat(257))).status).toBe(400)
+      expect((await search({ value: 'ml' })).status).toBe(400)
     })
 
     it('does not let unverified reputation outcomes affect served discovery scores', async () => {

@@ -1,10 +1,14 @@
+import { parseWebhookOrigin } from './webhookPolicy.js'
+import { createWebhookNetworkPolicy } from './webhookNetwork.js'
+
 export const config = {
   env: process.env.NODE_ENV || 'development',
   isDev: process.env.NODE_ENV !== 'production',
   isProd: process.env.NODE_ENV === 'production',
   server: {
     host: process.env.HOST || '0.0.0.0',
-    port: Number.parseInt(process.env.PORT || '3001', 10)
+    port: Number.parseInt(process.env.PORT || '3001', 10),
+    trustProxyHops: Number(process.env.TRUST_PROXY_HOPS || '0')
   },
   database: {
     url: process.env.DATABASE_URL || null,
@@ -27,6 +31,7 @@ export const config = {
     refreshTokenTTL: process.env.JWT_REFRESH_TTL || '7d'
   },
   auth: {
+    challengeMaxPending: Number(process.env.AUTH_CHALLENGE_MAX_PENDING ?? '10000'),
     adminWallets: (process.env.ADMIN_WALLETS || '')
       .split(',')
       .map((item) => item.trim().toLowerCase())
@@ -52,7 +57,7 @@ export const config = {
   },
   chain: {
     rpcUrl: process.env.CHAIN_RPC_URL || null,
-    minConfirmations: Number.parseInt(process.env.CHAIN_MIN_CONFIRMATIONS || '3', 10),
+    minConfirmations: Number(process.env.CHAIN_MIN_CONFIRMATIONS || '3'),
     requireVerification: process.env.CHAIN_REQUIRE_VERIFICATION === 'true'
   },
   publicApi: {
@@ -60,12 +65,18 @@ export const config = {
   },
   state: {
     filePath: process.env.STATE_FILE_PATH || '.data/runtime-state.json',
-    flushIntervalMs: Number.parseInt(process.env.STATE_FLUSH_INTERVAL_MS || '5000', 10)
+    flushIntervalMs: Number.parseInt(process.env.STATE_FLUSH_INTERVAL_MS || '5000', 10),
+    requireExisting: process.env.STATE_REQUIRE_EXISTING === 'true',
+    exclusiveLock: process.env.STATE_EXCLUSIVE_LOCK === 'true',
+    requireV2: process.env.STATE_REQUIRE_SNAPSHOT_V2 === 'true',
+    validateRecordIds: process.env.STATE_VALIDATE_RECORD_IDS === 'true'
   },
   webhooks: {
     timeoutMs: Number.parseInt(process.env.WEBHOOK_TIMEOUT_MS || '2500', 10),
     maxAttempts: Number.parseInt(process.env.WEBHOOK_MAX_ATTEMPTS || '3', 10),
-    signingSecret: process.env.WEBHOOK_SIGNING_SECRET || null
+    signingSecret: process.env.WEBHOOK_SIGNING_SECRET || null,
+    allowedOrigins: (process.env.WEBHOOK_ALLOWED_ORIGINS || '').split(',').map((item) => item.trim()).filter(Boolean),
+    allowedIPv4Cidrs: process.env.WEBHOOK_ALLOWED_IPV4_CIDRS ?? null
   },
   observability: {
     availabilityTargetPct: Number.parseInt(process.env.SLO_AVAILABILITY_TARGET || '99', 10),
@@ -79,6 +90,43 @@ export const config = {
 
 export function validateConfig() {
   const errors = []
+
+  if (!Number.isSafeInteger(config.auth.challengeMaxPending) || config.auth.challengeMaxPending < 1 ||
+      config.auth.challengeMaxPending > 10000) {
+    errors.push('AUTH_CHALLENGE_MAX_PENDING must be an integer between 1 and 10000')
+  }
+
+  if (process.env.STATE_REQUIRE_EXISTING !== undefined &&
+      !['true', 'false'].includes(process.env.STATE_REQUIRE_EXISTING)) {
+    errors.push('STATE_REQUIRE_EXISTING must be true or false')
+  }
+
+  if (process.env.STATE_EXCLUSIVE_LOCK !== undefined &&
+      !['true', 'false'].includes(process.env.STATE_EXCLUSIVE_LOCK)) {
+    errors.push('STATE_EXCLUSIVE_LOCK must be true or false')
+  }
+
+  for (const name of ['STATE_REQUIRE_SNAPSHOT_V2', 'STATE_VALIDATE_RECORD_IDS']) {
+    if (process.env[name] !== undefined && !['true', 'false'].includes(process.env[name])) {
+      errors.push(`${name} must be true or false`)
+    }
+  }
+
+  if (!Number.isSafeInteger(config.server.trustProxyHops) || config.server.trustProxyHops < 0) {
+    errors.push('TRUST_PROXY_HOPS must be a non-negative integer')
+  }
+
+  try {
+    config.webhooks.allowedOrigins = config.webhooks.allowedOrigins.map(parseWebhookOrigin)
+  } catch (error) {
+    errors.push(`WEBHOOK_ALLOWED_ORIGINS: ${error.message}`)
+  }
+
+  try {
+    createWebhookNetworkPolicy(config.webhooks.allowedIPv4Cidrs)
+  } catch (error) {
+    errors.push(`WEBHOOK_ALLOWED_IPV4_CIDRS: ${error.message}`)
+  }
 
   if (!config.jwt.secret) {
     if (config.isProd) {

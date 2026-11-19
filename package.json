@@ -5,7 +5,7 @@
   "description": "PayTray - AI expert discovery, real-time communication, and blockchain payments",
   "packageManager": "npm@11.16.0",
   "engines": {
-    "node": ">=18 <25"
+    "node": ">=18.17 <25"
   },
   "scripts": {
     "backend:start": "npm run start --workspace=@paytray/backend",

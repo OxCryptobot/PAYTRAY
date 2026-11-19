@@ -3,6 +3,7 @@ import cors from 'cors'
 import dotenv from 'dotenv'
 import helmet from 'helmet'
 import crypto from 'crypto'
+import undici from 'undici'
 
 import config, { validateConfig } from './lib/config.js'
 import { closeDatabase, getDatabaseStatus, initializeDatabase } from './lib/database.js'
@@ -18,16 +19,26 @@ import {
   validate
 } from './lib/errors.js'
 import { getLogger, requestLogger, errorLogger } from './lib/logger.js'
-import { loadStateSnapshot, saveStateSnapshot, SnapshotWriter } from './lib/stateStore.js'
+import { loadStateSnapshot, saveStateSnapshot, SnapshotWriter, SNAPSHOT_VERSION } from './lib/stateStore.js'
+import { acquireStateLock } from './lib/stateLock.js'
+import { ChallengeStore } from './lib/challengeStore.js'
+import { ArrayIdAllocator, NumericIdAllocator, StreamIdAllocator, selectNumericPage, sortedNumericRecords } from './lib/streamIds.js'
 import { SelfLearningRanker, FEATURES } from './lib/learning.js'
 import { ChainVerifier } from './lib/chainVerifier.js'
 import { LEARNING_TRUST_POLICY, migrateLearningTrust } from './lib/learningTrust.js'
 import { SessionStore } from './lib/sessions.js'
-import { semanticSkillScore } from './lib/semantic.js'
+import { createSemanticSkillScorer } from './lib/semantic.js'
+import { recoverWebhookDelivery } from './lib/webhookRecovery.js'
+import { isWebhookDestinationAllowed } from './lib/webhookPolicy.js'
+import { createWebhookDispatcher, createWebhookNetworkPolicy, isAllowedWebhookLiteral } from './lib/webhookNetwork.js'
+import { calculateStreamedAmount, hasUnknownCancellationTime } from './lib/streamAccrual.js'
+import { inspectStream } from './lib/reconciliation.js'
+import { recordOutcomeAssertion, summarizeOutcomeAssertions } from './lib/outcomeAssertions.js'
 import { JsonRpcProvider } from 'ethers'
 import {
   generateServiceToken,
   generateTokenPair,
+  decodeToken,
   verifyToken,
   verifyWalletSignature,
   checkRateLimit,
@@ -45,6 +56,8 @@ const matchSessions = new Map()
 const conversationThreads = new Map()
 const engagementContracts = new Map()
 const reputationEvents = []
+const reputationEventIds = new ArrayIdAllocator(reputationEvents, 'reputation event', markStateDirty)
+const messageIdAllocators = new WeakMap()
 const RANKING_WEIGHTS = Object.freeze({
   skillMatch: 0.3,
   budgetScore: 0.15,
@@ -59,9 +72,14 @@ const rankingModel = {
   version: 1,
   trainedAt: null,
   expertiseScores: {},
+  evidence: 'unverified_self_reported_outcomes',
+  decisionEligible: false,
   weights: RANKING_WEIGHTS,
   evaluation: {
     sampleSize: 0,
+    evidence: 'unverified_self_reported_outcomes',
+    isHeldOut: false,
+    decisionEligible: false,
     metrics: {
       completionPaidRate: 0,
       disputedRate: 0,
@@ -81,15 +99,34 @@ const sessionStore = new SessionStore()
 const selfReview = { lastRunAt: null, runs: 0, ranking: null, risk: null }
 const chainRegistry = new Map([[String(config.payments.settlementChainId), { enabled: true, reason: 'default settlement chain' }]])
 const paymentCreateIdempotency = new Map()
+const paymentWithdrawIdempotency = new Map()
+const streamIdAllocator = new StreamIdAllocator(paymentStreams, markStateDirty)
 const queueJobs = new Map()
 const extensionHooks = new Map()
 const webhookDeliveries = new Map()
-const authChallenges = new Map()
-const walletVerifyChallenges = new Map()
+const queueJobIds = new NumericIdAllocator(queueJobs, 'queue job', markStateDirty)
+const extensionHookIds = new NumericIdAllocator(extensionHooks, 'extension hook', markStateDirty)
+const webhookDeliveryIds = new NumericIdAllocator(webhookDeliveries, 'webhook delivery', markStateDirty)
+const activeWebhookDeliveries = new Set()
+const authChallenges = new ChallengeStore()
+const walletVerifyChallenges = new ChallengeStore()
 const trustSignals = new Map()
 const offchainLedger = new Map()
 const identityLinks = new Map()
 const sessionArtifacts = new Map()
+const matchSessionIds = new NumericIdAllocator(matchSessions, 'match session', markStateDirty)
+const contractIds = new NumericIdAllocator(engagementContracts, 'contract', markStateDirty)
+const threadIds = new NumericIdAllocator(conversationThreads, 'thread', markStateDirty)
+const callIds = new NumericIdAllocator(calls, 'call', markStateDirty)
+const trustSignalIds = new NumericIdAllocator(trustSignals, 'trust signal', markStateDirty)
+const identityLinkIds = new NumericIdAllocator(identityLinks, 'identity link', markStateDirty)
+const artifactIds = new NumericIdAllocator(sessionArtifacts, 'session artifact', markStateDirty)
+const idAllocators = {
+  paymentStreams: streamIdAllocator, calls: callIds, matchSessions: matchSessionIds,
+  conversationThreads: threadIds, engagementContracts: contractIds, trustSignals: trustSignalIds,
+  identityLinks: identityLinkIds, sessionArtifacts: artifactIds, queueJobs: queueJobIds,
+  extensionHooks: extensionHookIds, webhookDeliveries: webhookDeliveryIds, reputationEvents: reputationEventIds
+}
 const requestMetrics = {
   total: 0,
   errors: 0,
@@ -117,7 +154,10 @@ let chainVerifier = null
 export function setChainVerifier(verifier) {
   chainVerifier = verifier
 }
-const snapshotWriter = new SnapshotWriter(serializeState, (snapshot) => saveStateSnapshot(config.state.filePath, snapshot))
+const snapshotWriter = new SnapshotWriter(serializeState, (snapshot) => saveStateSnapshot(config.state.filePath, snapshot, {
+  requireV2: config.state.requireV2,
+  validateRecordIds: config.state.validateRecordIds
+}))
 
 function nowIso() {
   return new Date().toISOString()
@@ -134,6 +174,14 @@ function hasScope(userScopes, requiredScope) {
 
   const [requiredPrefix] = requiredScope.split(':')
   return userScopes.includes(`${requiredPrefix}:*`)
+}
+
+function effectiveSessionScopes(scopes, walletAddress) {
+  const allowed = safeArray(scopes)
+  if (typeof walletAddress === 'string' && config.auth.adminWallets.includes(walletAddress.toLowerCase())) {
+    return allowed
+  }
+  return allowed.filter((scope) => typeof scope === 'string' && scope !== '*' && !scope.startsWith('admin:'))
 }
 
 function getDefaultScopes(walletAddress) {
@@ -210,7 +258,8 @@ function markStateDirty() {
 
 function serializeState() {
   return {
-    version: 1,
+    version: SNAPSHOT_VERSION,
+    idHighWater: Object.fromEntries(Object.entries(idAllocators).map(([name, allocator]) => [name, allocator.highWater()])),
     learningTrustPolicy: LEARNING_TRUST_POLICY,
     updatedAt: nowIso(),
     profiles: Array.from(profiles.entries()),
@@ -231,6 +280,7 @@ function serializeState() {
     sessions: sessionStore.toJSON(),
     chainRegistry: Array.from(chainRegistry.entries()),
     paymentCreateIdempotency: Array.from(paymentCreateIdempotency.entries()),
+    paymentWithdrawIdempotency: Array.from(paymentWithdrawIdempotency.entries()),
     queueJobs: Array.from(queueJobs.entries()),
     extensionHooks: Array.from(extensionHooks.entries()),
     webhookDeliveries: Array.from(webhookDeliveries.entries())
@@ -245,6 +295,10 @@ function restoreState(snapshot) {
   if (snapshot.learningTrustPolicy !== LEARNING_TRUST_POLICY) {
     snapshot = migrateLearningTrust(snapshot)
     markStateDirty()
+  }
+
+  for (const [name, value] of Object.entries(snapshot.idHighWater || {})) {
+    idAllocators[name].restoreHighWater(value)
   }
 
   for (const [key, value] of safeArray(snapshot.profiles)) profiles.set(key, value)
@@ -264,7 +318,7 @@ function restoreState(snapshot) {
     rankingModel.trainedAt = snapshot.rankingModel.trainedAt || null
     rankingModel.expertiseScores = snapshot.rankingModel.expertiseScores || {}
     rankingModel.weights = snapshot.rankingModel.weights || rankingModel.weights
-    rankingModel.evaluation = snapshot.rankingModel.evaluation || rankingModel.evaluation
+    rankingModel.evaluation = evaluateRankingModel()
   }
 
   chainRegistry.clear()
@@ -278,65 +332,145 @@ function restoreState(snapshot) {
 
   const restoredChains = safeArray(snapshot.chainRegistry)
   if (restoredChains.length) {
-    for (const [key, value] of restoredChains) chainRegistry.set(key, value)
+    for (const [key, value] of restoredChains) {
+      if (String(key) !== String(config.payments.settlementChainId) && value?.enabled) {
+        chainRegistry.set(key, {
+          ...value,
+          enabled: false,
+          disabledReason: 'unverified_reliability_evidence'
+        })
+        markStateDirty()
+      } else {
+        chainRegistry.set(key, value)
+      }
+    }
   } else {
     chainRegistry.set(String(config.payments.settlementChainId), { enabled: true, reason: 'default settlement chain' })
   }
 
   for (const [key, value] of safeArray(snapshot.queueJobs)) queueJobs.set(key, value)
   for (const [key, value] of safeArray(snapshot.paymentCreateIdempotency)) paymentCreateIdempotency.set(key, value)
+  for (const [key, value] of safeArray(snapshot.paymentWithdrawIdempotency)) paymentWithdrawIdempotency.set(key, value)
   for (const [key, value] of safeArray(snapshot.extensionHooks)) extensionHooks.set(key, value)
-  for (const [key, value] of safeArray(snapshot.webhookDeliveries)) webhookDeliveries.set(key, value)
+  for (const [key, value] of safeArray(snapshot.webhookDeliveries)) {
+    if (recoverWebhookDelivery(value, nowIso())) markStateDirty()
+    webhookDeliveries.set(key, value)
+  }
 }
 
 async function flushStateSnapshot(force = false) {
   return snapshotWriter.flush(force)
 }
 
-async function enqueueWebhookDeliveries(eventName, payload) {
+function prepareWebhookDeliveries(eventName) {
   const hooks = Array.from(extensionHooks.values()).filter((hook) => hook.event === eventName)
+  const ids = webhookDeliveryIds.reserve(hooks.length)
 
-  for (const hook of hooks) {
-    const id = String(webhookDeliveries.size + 1)
-    webhookDeliveries.set(id, {
-      id,
-      hookId: hook.id,
-      event: eventName,
-      callbackUrl: hook.callbackUrl,
-      payload,
-      status: 'pending',
-      attempts: 0,
-      maxAttempts: config.webhooks.maxAttempts,
-      createdAt: nowIso(),
-      updatedAt: nowIso(),
-      lastError: null
-    })
-  }
-
-  if (hooks.length > 0) {
-    markStateDirty()
+  return (payload) => {
+    for (const [index, hook] of hooks.entries()) {
+      const id = ids[index]
+      activeWebhookDeliveries.add(id)
+      webhookDeliveries.set(id, {
+        id,
+        hookId: hook.id,
+        event: eventName,
+        callbackUrl: hook.callbackUrl,
+        payload,
+        status: 'producer_pending',
+        attempts: 0,
+        maxAttempts: config.webhooks.maxAttempts,
+        createdAt: nowIso(),
+        updatedAt: nowIso(),
+        lastError: null
+      })
+    }
+    if (hooks.length > 0) markStateDirty()
+    return ids
   }
 }
 
-async function processWebhookDeliveries({ dryRun = false, canProcessDelivery = null } = {}) {
+async function flushProducedWebhooks(ids = []) {
+  try {
+    await flushStateSnapshot()
+    if (ids.length > 0) {
+      for (const id of ids) {
+        const delivery = webhookDeliveries.get(id)
+        delivery.status = 'pending'
+        delivery.updatedAt = nowIso()
+      }
+      markStateDirty()
+      await flushStateSnapshot()
+    }
+  } catch (error) {
+    for (const id of ids) {
+      const delivery = webhookDeliveries.get(id)
+      delivery.status = 'dead'
+      delivery.lastError = 'producer_persistence_failed_outcome_unknown'
+      delivery.updatedAt = nowIso()
+    }
+    if (ids.length > 0) markStateDirty()
+    throw error
+  } finally {
+    for (const id of ids) activeWebhookDeliveries.delete(id)
+  }
+}
+
+async function processWebhookDeliveries({ dryRun = false, canProcessDelivery = null, limit = 25, afterId = 0 } = {}) {
   const results = []
+  let nextCursor = null
 
-  for (const delivery of webhookDeliveries.values()) {
-    if (!['pending', 'failed'].includes(delivery.status)) continue
+  for (const delivery of sortedNumericRecords(webhookDeliveries, 'webhook deliveries')) {
+    if (delivery.status !== 'pending' || activeWebhookDeliveries.has(delivery.id)) continue
     if (typeof canProcessDelivery === 'function' && !canProcessDelivery(delivery)) continue
+    if (Number(delivery.id) <= afterId) continue
+    if (results.length >= limit) {
+      nextCursor = results[results.length - 1].id
+      break
+    }
 
-    delivery.attempts += 1
-    delivery.updatedAt = nowIso()
-    delivery.status = 'processing'
-
-    try {
+    if (dryRun) {
       const envelope = createWebhookDispatchEnvelope(delivery)
-      delivery.lastSignature = envelope.signatureHeader
-      delivery.lastSignatureTimestamp = envelope.timestamp
+      results.push({ id: delivery.id, status: delivery.status, signature: envelope.signatureHeader, signatureTimestamp: envelope.timestamp })
+      continue
+    }
 
-      if (!dryRun) {
+    if (!isWebhookDestinationAllowed(delivery.callbackUrl, config.webhooks.allowedOrigins)) {
+      results.push({ id: delivery.id, status: 'blocked', error: 'webhook_origin_not_allowed' })
+      continue
+    }
+    if (!isAllowedWebhookLiteral(delivery.callbackUrl)) {
+      results.push({ id: delivery.id, status: 'blocked', error: 'webhook_address_not_public_ipv4' })
+      continue
+    }
+    const networkPolicy = createWebhookNetworkPolicy(config.webhooks.allowedIPv4Cidrs)
+    if (!isAllowedWebhookLiteral(delivery.callbackUrl, networkPolicy)) {
+      results.push({ id: delivery.id, status: 'blocked', error: 'webhook_address_not_allowed' })
+      continue
+    }
+
+    activeWebhookDeliveries.add(delivery.id)
+    try {
+      const previous = { status: delivery.status, attempts: delivery.attempts, updatedAt: delivery.updatedAt }
+      delivery.attempts += 1
+      delivery.updatedAt = nowIso()
+      delivery.status = 'processing'
+      markStateDirty()
+      try {
+        await flushStateSnapshot()
+      } catch (error) {
+        Object.assign(delivery, previous)
+        markStateDirty()
+        throw error
+      }
+
+      try {
+        const envelope = createWebhookDispatchEnvelope(delivery)
+        delivery.lastSignature = envelope.signatureHeader
+        delivery.lastSignatureTimestamp = envelope.timestamp
+
         const controller = new AbortController()
         const timeout = setTimeout(() => controller.abort(), config.webhooks.timeoutMs)
+        const dispatcher = createWebhookDispatcher(networkPolicy)
 
         try {
           const headers = {
@@ -348,11 +482,13 @@ async function processWebhookDeliveries({ dryRun = false, canProcessDelivery = n
             headers['x-paytray-signature'] = envelope.signatureHeader
           }
 
-          const response = await fetch(delivery.callbackUrl, {
+          const response = await undici.fetch(delivery.callbackUrl, {
             method: 'POST',
             headers,
             body: envelope.body,
-            signal: controller.signal
+            signal: controller.signal,
+            redirect: 'error',
+            dispatcher
           })
 
           if (!response.ok) {
@@ -360,24 +496,35 @@ async function processWebhookDeliveries({ dryRun = false, canProcessDelivery = n
           }
         } finally {
           clearTimeout(timeout)
+          await dispatcher.destroy()
         }
-      }
 
-      delivery.status = 'delivered'
-      delivery.lastError = null
-      results.push({ id: delivery.id, status: delivery.status })
-    } catch (error) {
-      delivery.lastError = error.message
-      delivery.status = delivery.attempts >= delivery.maxAttempts ? 'dead' : 'failed'
-      results.push({ id: delivery.id, status: delivery.status, error: delivery.lastError })
+        delivery.status = 'delivered'
+        delivery.lastError = null
+        results.push({ id: delivery.id, status: delivery.status })
+      } catch (error) {
+        delivery.lastError = ['webhook_dns_non_public_or_empty', 'webhook_dns_address_not_allowed'].includes(error.cause?.message)
+          ? error.cause.message
+          : error.message
+        delivery.status = 'dead'
+        results.push({ id: delivery.id, status: delivery.status, error: delivery.lastError })
+      }
+      markStateDirty()
+      try {
+        await flushStateSnapshot()
+      } catch (error) {
+        delivery.status = 'dead'
+        delivery.lastError = 'delivery_result_persistence_failed_outcome_unknown'
+        delivery.updatedAt = nowIso()
+        markStateDirty()
+        throw error
+      }
+    } finally {
+      activeWebhookDeliveries.delete(delivery.id)
     }
   }
 
-  if (results.length > 0) {
-    markStateDirty()
-  }
-
-  return results
+  return { results, nextCursor }
 }
 
 function nowSeconds() {
@@ -472,19 +619,7 @@ function buildAuthChallengeMessage(walletAddress, nonce, issuedAt, expiresAt) {
   ].join('\n')
 }
 
-function cleanupExpiredAuthChallenges() {
-  const now = Date.now()
-
-  for (const [challengeId, challenge] of authChallenges.entries()) {
-    if (now > challenge.expiresAtMs) {
-      authChallenges.delete(challengeId)
-    }
-  }
-}
-
 function createAuthChallenge(walletAddress) {
-  cleanupExpiredAuthChallenges()
-
   const challengeId = crypto.randomUUID()
   const nonce = crypto.randomBytes(16).toString('hex')
   const issuedAt = nowIso()
@@ -502,15 +637,14 @@ function createAuthChallenge(walletAddress) {
     message
   }
 
-  authChallenges.set(challengeId, challenge)
+  authChallenges.add(challenge, config.auth.challengeMaxPending)
   return challenge
 }
 
 function consumeAuthChallenge(challengeId, walletAddress, message) {
-  cleanupExpiredAuthChallenges()
-
   const challenge = authChallenges.get(challengeId)
-  if (!challenge) {
+  if (!challenge || Date.now() > challenge.expiresAtMs) {
+    if (challenge) authChallenges.delete(challengeId)
     throw new AuthenticationError('Auth challenge is invalid or expired')
   }
 
@@ -521,11 +655,6 @@ function consumeAuthChallenge(challengeId, walletAddress, message) {
 
   if (challenge.message !== message) {
     throw new AuthenticationError('Auth challenge message mismatch')
-  }
-
-  if (Date.now() > challenge.expiresAtMs) {
-    authChallenges.delete(challengeId)
-    throw new AuthenticationError('Auth challenge is invalid or expired')
   }
 
   authChallenges.delete(challengeId)
@@ -544,19 +673,7 @@ function buildWalletVerifyChallengeMessage(walletAddress, chainId, nonce, issued
   ].join('\n')
 }
 
-function cleanupExpiredWalletVerifyChallenges() {
-  const now = Date.now()
-
-  for (const [challengeId, challenge] of walletVerifyChallenges.entries()) {
-    if (now > challenge.expiresAtMs) {
-      walletVerifyChallenges.delete(challengeId)
-    }
-  }
-}
-
 function createWalletVerifyChallenge(walletAddress, chainId) {
-  cleanupExpiredWalletVerifyChallenges()
-
   const challengeId = crypto.randomUUID()
   const nonce = crypto.randomBytes(16).toString('hex')
   const issuedAt = nowIso()
@@ -575,13 +692,14 @@ function createWalletVerifyChallenge(walletAddress, chainId) {
     message
   }
 
-  walletVerifyChallenges.set(challengeId, challenge)
+  walletVerifyChallenges.add(challenge, config.auth.challengeMaxPending)
   return challenge
 }
 
 function createWebhookDispatchEnvelope(delivery) {
   const timestamp = String(Date.now())
   const bodyPayload = {
+    deliveryId: delivery.id,
     event: delivery.event,
     payload: delivery.payload
   }
@@ -598,10 +716,9 @@ function createWebhookDispatchEnvelope(delivery) {
 }
 
 function consumeWalletVerifyChallenge(challengeId, walletAddress, message, chainId) {
-  cleanupExpiredWalletVerifyChallenges()
-
   const challenge = walletVerifyChallenges.get(challengeId)
-  if (!challenge) {
+  if (!challenge || Date.now() > challenge.expiresAtMs) {
+    if (challenge) walletVerifyChallenges.delete(challengeId)
     throw new AuthenticationError('Wallet verification challenge is invalid or expired')
   }
 
@@ -617,11 +734,6 @@ function consumeWalletVerifyChallenge(challengeId, walletAddress, message, chain
 
   if (challenge.message !== message) {
     throw new AuthenticationError('Wallet verification challenge message mismatch')
-  }
-
-  if (Date.now() > challenge.expiresAtMs) {
-    walletVerifyChallenges.delete(challengeId)
-    throw new AuthenticationError('Wallet verification challenge is invalid or expired')
   }
 
   walletVerifyChallenges.delete(challengeId)
@@ -647,22 +759,16 @@ function canManageQueueJob(job, walletAddress, isAdmin) {
 
 function computeReliabilityMetrics() {
   const streamValues = Array.from(paymentStreams.values())
-
-  if (!streamValues.length) {
-    return {
-      totalStreams: 0,
-      reflectedStreams: 0,
-      reliabilityPct: 100
-    }
-  }
-
   const reflectedStreams = streamValues.filter((stream) => stream.confirmationState === 'reflected').length
-  const reliabilityPct = Number(((reflectedStreams / streamValues.length) * 100).toFixed(2))
 
   return {
     totalStreams: streamValues.length,
     reflectedStreams,
-    reliabilityPct
+    reflectedStreamRatioPct: streamValues.length
+      ? Number(((reflectedStreams / streamValues.length) * 100).toFixed(2))
+      : null,
+    reliabilityPct: null,
+    evidence: 'unverified_stream_states'
   }
 }
 
@@ -676,6 +782,7 @@ function computeOperationalBacklogMetrics() {
     processing: jobs.filter((job) => job.status === 'processing').length,
     failed: jobs.filter((job) => job.status === 'failed').length,
     dead: jobs.filter((job) => job.status === 'dead').length,
+    manualReview: jobs.filter((job) => job.status === 'manual_review').length,
     completed: jobs.filter((job) => job.status === 'completed').length
   }
 
@@ -717,32 +824,18 @@ function recomputeRankingEvaluation() {
   rankingModel.evaluation = evaluateRankingModel()
 }
 
-function getLedgerEntry(wallet, chainId) {
-  const key = `${wallet.toLowerCase()}:${chainId}`
-  if (!offchainLedger.has(key)) {
-    offchainLedger.set(key, {
-      wallet: wallet.toLowerCase(),
-      chainId: Number(chainId),
-      currency: 'USDC',
-      pendingBalance: 0,
-      settledBalance: 0,
-      updatedAt: nowIso()
-    })
-  }
-  return offchainLedger.get(key)
-}
-
-function applyLedgerDelta(wallet, chainId, { pending = 0, settled = 0 }) {
-  const entry = getLedgerEntry(wallet, chainId)
-  entry.pendingBalance = Math.max(0, entry.pendingBalance + pending)
-  entry.settledBalance = Math.max(0, entry.settledBalance + settled)
-  entry.updatedAt = nowIso()
-}
-
 async function verifyStreamTransaction(stream, state, txHash) {
+  if (txHash != null && (typeof txHash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(txHash))) {
+    throw new ValidationError('txHash must be a 32-byte hexadecimal transaction hash')
+  }
+  if (state === 'reflected' && txHash != null &&
+      (!stream.txHash || txHash.toLowerCase() !== String(stream.txHash).toLowerCase())) {
+    throw new ConflictError('txHash does not match the transaction bound at inclusion')
+  }
   if (!chainVerifier) {
-    if (config.chain.requireVerification) {
-      throw new AppError('Chain verification is required but no RPC is configured', 503)
+    if (config.chain.requireVerification || txHash != null ||
+        (state === 'reflected' && (stream.txHash || stream.chainVerification))) {
+      throw new AppError('Chain verification is required for this confirmation but no RPC is configured', 503)
     }
     return null
   }
@@ -752,19 +845,21 @@ async function verifyStreamTransaction(stream, state, txHash) {
     throw new ValidationError('txHash is required for on-chain verified confirmation')
   }
 
+  const result = await chainVerifier.verify(String(hash), { expectedChainId: stream.chainId })
+  const acceptable = state === 'reflected' ? ['confirmed'] : ['included', 'confirmed']
+  if (!acceptable.includes(result.status)) {
+    throw new ConflictError(`Transaction is not ${state === 'reflected' ? 'confirmed' : 'included'} on-chain (${result.status})`)
+  }
+  return { ...result, verifiedAt: nowIso() }
+}
+
+function assertTransactionAvailable(stream, hash) {
   const normalizedHash = String(hash).toLowerCase()
   for (const other of paymentStreams.values()) {
     if (other.id !== stream.id && other.txHash && String(other.txHash).toLowerCase() === normalizedHash) {
       throw new ConflictError('Transaction is already bound to another stream')
     }
   }
-
-  const result = await chainVerifier.verify(String(hash))
-  const acceptable = state === 'reflected' ? ['confirmed'] : ['included', 'confirmed']
-  if (!acceptable.includes(result.status)) {
-    throw new ConflictError(`Transaction is not ${state === 'reflected' ? 'confirmed' : 'included'} on-chain (${result.status})`)
-  }
-  return { ...result, verifiedAt: nowIso() }
 }
 
 function learnFromStreamOutcome(stream, disputed) {
@@ -775,7 +870,13 @@ function learnFromStreamOutcome(stream, disputed) {
 }
 
 function pruneSessions() {
-  return sessionStore.prune(7 * 24 * 3600 * 1000)
+  return sessionStore.prune()
+}
+
+function recordIssuedTokenExpirations(sid, tokens) {
+  const access = decodeToken(tokens.accessToken)
+  const refresh = decodeToken(tokens.refreshToken)
+  sessionStore.recordTokenExpirations(sid, access?.exp, refresh?.exp)
 }
 
 function runSelfReview() {
@@ -841,6 +942,8 @@ function trainRankingModelFromOutcomes() {
   return {
     version: rankingModel.version,
     trainedAt: rankingModel.trainedAt,
+    evidence: rankingModel.evidence,
+    decisionEligible: false,
     sampleSize: reputationEvents.length,
     expertiseScores,
     evaluation: rankingModel.evaluation
@@ -853,6 +956,9 @@ function evaluateRankingModel() {
   if (totalEvents === 0) {
     return {
       sampleSize: 0,
+      evidence: 'unverified_self_reported_outcomes',
+      isHeldOut: false,
+      decisionEligible: false,
       metrics: {
         completionPaidRate: 0,
         disputedRate: 0,
@@ -878,6 +984,9 @@ function evaluateRankingModel() {
 
   return {
     sampleSize: totalEvents,
+    evidence: 'unverified_self_reported_outcomes',
+    isHeldOut: false,
+    decisionEligible: false,
     metrics: {
       completionPaidRate: Number((completedPaid / totalEvents).toFixed(4)),
       disputedRate: Number((disputed / totalEvents).toFixed(4)),
@@ -1088,21 +1197,6 @@ function calculateProfileCompleteness(profile) {
   return Math.round((filled / fields.length) * 100)
 }
 
-function calculateStreamedAmount(stream) {
-  const currentTime = nowSeconds()
-
-  if (currentTime <= stream.start_time) {
-    return 0
-  }
-
-  if (currentTime >= stream.stop_time) {
-    return stream.amount
-  }
-
-  const progress = (currentTime - stream.start_time) / (stream.stop_time - stream.start_time)
-  return Number((stream.amount * progress).toFixed(8))
-}
-
 function assertStreamAccess(stream, walletAddress, action = 'access') {
   const normalizedWallet = walletAddress.toLowerCase()
 
@@ -1141,7 +1235,7 @@ app.use((req, res, next) => {
 
   next()
 })
-app.set('trust proxy', 1)
+app.set('trust proxy', config.server.trustProxyHops)
 
 function authenticateToken(req, res, next) {
   const token = req.headers.authorization?.split(' ')[1]
@@ -1161,7 +1255,7 @@ function authenticateToken(req, res, next) {
     req.sessionId = req.user.sid
     req.userId = req.user.userId
     req.walletAddress = req.user.walletAddress
-    req.scopes = safeArray(req.user.scopes)
+    req.scopes = effectiveSessionScopes(req.user.scopes, req.walletAddress)
     next()
   } catch (error) {
     next(new AuthenticationError(error.message))
@@ -1195,6 +1289,8 @@ app.get('/health', (req, res) => {
       database: getDatabaseStatus(),
       livekit: config.livekit.apiKey ? 'configured' : 'missing',
       paymentsReliability: reliability.reliabilityPct,
+      paymentsReliabilityEvidence: reliability.evidence,
+      reflectedStreamRatioPct: reliability.reflectedStreamRatioPct,
       p95LatencyMs: p95Latency
     }
   })
@@ -1244,7 +1340,7 @@ app.post('/api/auth/challenge', (req, res, next) => {
   }
 })
 
-app.post('/api/auth/login', (req, res, next) => {
+app.post('/api/auth/login', async (req, res, next) => {
   try {
     const { wallet, signature, challengeId, message, scopes: requestedScopes } = req.body
     const validated = validate(
@@ -1274,11 +1370,23 @@ app.post('/api/auth/login', (req, res, next) => {
     }
 
     const user = getOrCreateUser(validated.wallet)
-  const defaultScopes = getDefaultScopes(user.wallet_address)
-  const scopes = resolveLoginScopes(defaultScopes, requestedScopes)
+    const defaultScopes = getDefaultScopes(user.wallet_address)
+    const scopes = resolveLoginScopes(defaultScopes, requestedScopes)
     const session = sessionStore.create(user.id, user.wallet_address, scopes)
-    const tokens = generateTokenPair(user.id, user.wallet_address, scopes, session)
     markStateDirty()
+    let tokens
+    try {
+      tokens = generateTokenPair(user.id, user.wallet_address, scopes, session)
+      recordIssuedTokenExpirations(session.sid, tokens)
+      await flushStateSnapshot()
+    } catch (error) {
+      sessionStore.revoke(session.sid, 'persistence_failed')
+      markStateDirty()
+      throw error
+    }
+    if (!sessionStore.isActive(session.sid)) {
+      throw new AuthenticationError('Session is no longer active')
+    }
     requestMetrics.auth.loginSuccess += 1
 
     res.json({
@@ -1301,7 +1409,7 @@ app.post('/api/auth/login', (req, res, next) => {
   }
 })
 
-app.post('/api/auth/refresh', (req, res, next) => {
+app.post('/api/auth/refresh', async (req, res, next) => {
   try {
     const refreshToken = req.body?.refreshToken
     if (typeof refreshToken !== 'string' || !refreshToken) {
@@ -1316,7 +1424,10 @@ app.post('/api/auth/refresh', (req, res, next) => {
     }
 
     const rotation = sessionStore.rotate(claims.sid, claims.jti)
-    markStateDirty()
+    if (!rotation.ok && rotation.reason === 'reuse_detected') {
+      markStateDirty()
+      await flushStateSnapshot()
+    }
     if (!rotation.ok) {
       throw new AuthenticationError(rotation.reason === 'reuse_detected'
         ? 'Refresh token reuse detected; session revoked'
@@ -1324,23 +1435,47 @@ app.post('/api/auth/refresh', (req, res, next) => {
     }
 
     const { family } = rotation
-    const tokens = generateTokenPair(family.userId, family.wallet, family.scopes, { sid: family.sid, jti: rotation.jti })
+    family.scopes = effectiveSessionScopes(family.scopes, family.wallet)
+    markStateDirty()
+    let tokens
+    try {
+      tokens = generateTokenPair(family.userId, family.wallet, family.scopes, { sid: family.sid, jti: rotation.jti })
+      recordIssuedTokenExpirations(family.sid, tokens)
+    } catch (error) {
+      sessionStore.revoke(family.sid, 'token_issue_failed')
+      markStateDirty()
+      throw error
+    }
+    await flushStateSnapshot()
+    if (!sessionStore.isActive(family.sid) || family.currentJti !== rotation.jti) {
+      throw new AuthenticationError('Session is no longer active')
+    }
     res.json({ success: true, tokens })
   } catch (error) {
     next(error)
   }
 })
 
-app.post('/api/auth/logout', authenticateToken, (req, res) => {
-  sessionStore.revoke(req.sessionId, 'logout')
-  markStateDirty()
-  res.json({ success: true })
+app.post('/api/auth/logout', authenticateToken, async (req, res, next) => {
+  try {
+    sessionStore.revoke(req.sessionId, 'logout')
+    markStateDirty()
+    await flushStateSnapshot()
+    res.json({ success: true })
+  } catch (error) {
+    next(error)
+  }
 })
 
-app.post('/api/auth/logout-all', authenticateToken, (req, res) => {
-  const revoked = sessionStore.revokeAllForWallet(req.walletAddress, 'logout_all')
-  markStateDirty()
-  res.json({ success: true, revoked })
+app.post('/api/auth/logout-all', authenticateToken, async (req, res, next) => {
+  try {
+    const revoked = sessionStore.revokeAllForWallet(req.walletAddress, 'logout_all')
+    markStateDirty()
+    await flushStateSnapshot()
+    res.json({ success: true, revoked })
+  } catch (error) {
+    next(error)
+  }
 })
 
 app.get('/api/auth/sessions', authenticateToken, (req, res) => {
@@ -1530,6 +1665,9 @@ app.delete('/api/profiles/:wallet', authenticateToken, (req, res, next) => {
 
 app.post('/api/discovery/search', authenticateToken, (req, res, next) => {
   try {
+    if (req.body.domain != null && (typeof req.body.domain !== 'string' || req.body.domain.length > 256)) {
+      throw new ValidationError('Domain must be a string of at most 256 characters')
+    }
     const filters = {
       domain: req.body.domain || null,
       maxBudget: req.body.maxBudget || null,
@@ -1538,6 +1676,7 @@ app.post('/api/discovery/search', authenticateToken, (req, res, next) => {
       chainPreference: req.body.chainPreference || config.payments.settlementChainId,
       availableDay: req.body.availableDay ? String(req.body.availableDay).toLowerCase() : null
     }
+    const semanticScorer = filters.domain ? createSemanticSkillScorer(filters.domain) : null
 
     const candidates = Array.from(profiles.values())
       .map((record) => record.profile)
@@ -1554,7 +1693,7 @@ app.post('/api/discovery/search', authenticateToken, (req, res, next) => {
           score: ranked.totalScore,
           scoreBreakdown: ranked.breakdown,
           scoreExplanation: ranked.explanation,
-          semanticMatch: filters.domain ? semanticSkillScore(filters.domain, profile) : null,
+          semanticMatch: semanticScorer ? semanticScorer(profile) : null,
           modelVersion: ranked.modelVersion,
           explorationBonus: ranked.explorationBonus,
           rankScore: Number((ranked.totalScore + ranked.explorationBonus).toFixed(2))
@@ -1562,7 +1701,7 @@ app.post('/api/discovery/search', authenticateToken, (req, res, next) => {
       })
       .sort((a, b) => b.rankScore - a.rankScore)
 
-    const sessionId = String(matchSessions.size + 1)
+    const sessionId = matchSessionIds.next()
     const session = {
       id: sessionId,
       requesterWallet: req.walletAddress,
@@ -1608,11 +1747,11 @@ app.post('/api/matches/:sessionId/select', authenticateToken, (req, res, next) =
       throw new ValidationError('Selected expert was not in candidate set')
     }
 
+    const contractId = contractIds.next()
     session.selectedWallet = expertWallet
     session.selectedAt = nowIso()
     matchSessions.set(session.id, session)
 
-    const contractId = String(engagementContracts.size + 1)
     const engagementContract = {
       id: contractId,
       sessionId: session.id,
@@ -1650,7 +1789,7 @@ app.post('/api/matches/:sessionId/handoff', authenticateToken, async (req, res, 
       throw new ValidationError('Select an expert before handoff')
     }
 
-    const threadId = String(conversationThreads.size + 1)
+    const threadId = threadIds.next()
     const context = {
       objective: req.body.objective || 'intro consultation',
       budget: Number(req.body.budget || 0),
@@ -1668,10 +1807,11 @@ app.post('/api/matches/:sessionId/handoff', authenticateToken, async (req, res, 
       createdAt: nowIso()
     }
 
+    const enqueueWebhooks = prepareWebhookDeliveries('match.handoff.created')
     conversationThreads.set(threadId, thread)
     markStateDirty()
 
-    await enqueueWebhookDeliveries('match.handoff.created', {
+    const deliveryIds = enqueueWebhooks({
       threadId: thread.id,
       sessionId: session.id,
       participants: thread.participants,
@@ -1679,6 +1819,7 @@ app.post('/api/matches/:sessionId/handoff', authenticateToken, async (req, res, 
       createdAt: thread.createdAt
     })
 
+    await flushProducedWebhooks(deliveryIds)
     res.json({ success: true, thread, handoff: { context, sessionId: session.id } })
   } catch (error) {
     next(error)
@@ -1702,8 +1843,16 @@ app.post('/api/threads/:threadId/messages', authenticateToken, (req, res, next) 
       throw new ValidationError('Message text is required')
     }
 
+    if (!Array.isArray(thread.messages)) {
+      throw new AppError('Cannot allocate message ID: existing records require reconciliation', 503)
+    }
+    let allocator = messageIdAllocators.get(thread.messages)
+    if (!allocator) {
+      allocator = new ArrayIdAllocator(thread.messages, 'message')
+      messageIdAllocators.set(thread.messages, allocator)
+    }
     const message = {
-      id: String(thread.messages.length + 1),
+      id: allocator.next(),
       authorWallet: req.walletAddress,
       text,
       createdAt: nowIso()
@@ -1747,7 +1896,7 @@ app.post('/api/reputation/events', authenticateToken, async (req, res, next) => 
     }
 
     const event = {
-      id: String(reputationEvents.length + 1),
+      id: reputationEventIds.next(),
       wallet,
       sessionId: req.body.sessionId ? String(req.body.sessionId) : null,
       streamId: req.body.streamId ? String(req.body.streamId) : null,
@@ -1762,12 +1911,13 @@ app.post('/api/reputation/events', authenticateToken, async (req, res, next) => 
     const trust = assessEventTrust(event, req.walletAddress)
     event.trusted = trust.trusted
     event.trustReason = trust.reason
+    const enqueueWebhooks = prepareWebhookDeliveries('reputation.event.created')
     const learning = learnFromOutcome(event, reputationEvents.length)
     reputationEvents.push(event)
     recomputeRankingEvaluation()
     markStateDirty()
 
-    await enqueueWebhookDeliveries('reputation.event.created', {
+    const deliveryIds = enqueueWebhooks({
       eventId: event.id,
       wallet: event.wallet,
       outcome: event.outcome,
@@ -1776,6 +1926,7 @@ app.post('/api/reputation/events', authenticateToken, async (req, res, next) => 
       createdAt: event.createdAt
     })
 
+    await flushProducedWebhooks(deliveryIds)
     res.json({ success: true, event, summary: buildReputationSummary(wallet), learning })
   } catch (error) {
     next(error)
@@ -1938,7 +2089,7 @@ app.post('/api/wallet/verify/challenge', (req, res, next) => {
   }
 })
 
-app.post('/api/payments/streams', authenticateToken, (req, res, next) => {
+app.post('/api/payments/streams', authenticateToken, async (req, res, next) => {
   try {
     const chainId = Number.parseInt(req.body.chainId || String(config.payments.settlementChainId), 10)
     if (!Number.isFinite(chainId)) {
@@ -1979,6 +2130,7 @@ app.post('/api/payments/streams', authenticateToken, (req, res, next) => {
           throw new AppError('Idempotent stream reference is missing', 500)
         }
 
+        await flushStateSnapshot()
         return res.json({
           success: true,
           stream: existingStream,
@@ -2002,7 +2154,7 @@ app.post('/api/payments/streams', authenticateToken, (req, res, next) => {
       throw new AuthorizationError(`Payment blocked by risk engine: ${riskCheck.flags.join(', ')}`)
     }
 
-    const streamId = String(paymentStreams.size + 1)
+    const streamId = streamIdAllocator.next()
     const stream = {
       id: streamId,
       senderWallet: req.walletAddress,
@@ -2037,6 +2189,7 @@ app.post('/api/payments/streams', authenticateToken, (req, res, next) => {
     }
 
     markStateDirty()
+    await flushStateSnapshot()
     res.json({
       success: true,
       stream,
@@ -2132,11 +2285,16 @@ app.post('/api/payments/streams/:streamId/confirm', authenticateToken, async (re
         throw new ConflictError(`Cannot transition from ${stream.confirmationState} to included`)
       }
 
+      if (verification) assertTransactionAvailable(stream, req.body.txHash)
       stream.confirmationState = 'included'
       stream.includedAt = nowIso()
-      if (verification) stream.txHash = String(req.body.txHash)
+      if (verification) {
+        stream.txHash = String(req.body.txHash)
+        stream.chainVerification = verification
+      }
     }
 
+    let deliveryIds = []
     if (state === 'reflected') {
       if (stream.confirmationState !== 'included') {
         throw new ConflictError(`Cannot transition from ${stream.confirmationState} to reflected`)
@@ -2145,12 +2303,20 @@ app.post('/api/payments/streams/:streamId/confirm', authenticateToken, async (re
       if (!stream.includedAt) {
         throw new ValidationError('Stream must be included before reflection')
       }
+      if (verification) {
+        const includedBlock = stream.chainVerification?.blockHash
+        if (!includedBlock || !verification.blockHash ||
+            includedBlock.toLowerCase() !== verification.blockHash.toLowerCase()) {
+          throw new ConflictError('Transaction inclusion block missing or changed; settlement requires reconciliation')
+        }
+      }
+      const enqueueWebhooks = prepareWebhookDeliveries('payment.stream.reflected')
       stream.confirmationState = 'reflected'
       stream.reflectedAt = nowIso()
       stream.chainVerification = verification
       if (!stream.disputeState) learnFromStreamOutcome(stream, false)
 
-      await enqueueWebhookDeliveries('payment.stream.reflected', {
+      deliveryIds = enqueueWebhooks({
         streamId: stream.id,
         senderWallet: stream.senderWallet,
         recipientWallet: stream.recipientWallet,
@@ -2163,13 +2329,14 @@ app.post('/api/payments/streams/:streamId/confirm', authenticateToken, async (re
 
     paymentStreams.set(stream.id, stream)
     markStateDirty()
+    await flushProducedWebhooks(deliveryIds)
     res.json({ success: true, streamId: stream.id, uxState: stream.confirmationState })
   } catch (error) {
     next(error)
   }
 })
 
-app.post('/api/payments/streams/:streamId/withdraw', authenticateToken, (req, res, next) => {
+app.post('/api/payments/streams/:streamId/withdraw', authenticateToken, async (req, res, next) => {
   try {
     const stream = paymentStreams.get(req.params.streamId)
 
@@ -2180,7 +2347,22 @@ app.post('/api/payments/streams/:streamId/withdraw', authenticateToken, (req, re
     assertStreamAccess(stream, req.walletAddress, 'withdraw from')
 
     const amount = schemas.payment.amount(req.body.amount)
+    const idempotencyKey = getIdempotencyKey(req)
+    if (idempotencyKey) {
+      const existing = paymentWithdrawIdempotency.get(idempotencyKey)
+      if (existing) {
+        if (existing.ownerWallet !== req.walletAddress || existing.streamId !== stream.id || existing.amount !== amount) {
+          throw new ConflictError('Idempotency key reuse with different withdrawal request')
+        }
+        await flushStateSnapshot()
+        return res.json({ success: true, streamId: stream.id, amount, idempotentReplay: true, idempotencyKey })
+      }
+    }
     const streamed = calculateStreamedAmount(stream)
+    if (!Number.isFinite(streamed) || !Number.isFinite(stream.withdrawn) || stream.withdrawn < 0 ||
+        !Number.isFinite(stream.withdrawn + amount)) {
+      throw new AppError('Stream withdrawal state requires reconciliation', 503)
+    }
     const available = Math.max(0, streamed - stream.withdrawn)
 
     if (amount > available) {
@@ -2189,15 +2371,19 @@ app.post('/api/payments/streams/:streamId/withdraw', authenticateToken, (req, re
 
     stream.withdrawn += amount
     paymentStreams.set(stream.id, stream)
+    if (idempotencyKey) {
+      paymentWithdrawIdempotency.set(idempotencyKey, { ownerWallet: req.walletAddress, streamId: stream.id, amount })
+    }
     markStateDirty()
 
-    res.json({ success: true, streamId: stream.id, amount })
+    await flushStateSnapshot()
+    res.json({ success: true, streamId: stream.id, amount, idempotentReplay: false, idempotencyKey })
   } catch (error) {
     next(error)
   }
 })
 
-app.post('/api/payments/streams/:streamId/cancel', authenticateToken, (req, res, next) => {
+app.post('/api/payments/streams/:streamId/cancel', authenticateToken, async (req, res, next) => {
   try {
     const stream = paymentStreams.get(req.params.streamId)
 
@@ -2207,10 +2393,20 @@ app.post('/api/payments/streams/:streamId/cancel', authenticateToken, (req, res,
 
     assertStreamAccess(stream, req.walletAddress, 'cancel')
 
+    if (stream.status === 'cancelled') {
+      if (hasUnknownCancellationTime(stream)) {
+        throw new ConflictError('Cancellation time is unknown; stream requires reconciliation')
+      }
+      await flushStateSnapshot()
+      return res.json({ success: true, streamId: stream.id })
+    }
+
+    stream.cancelledAtSeconds = nowSeconds()
     stream.status = 'cancelled'
     paymentStreams.set(stream.id, stream)
     markStateDirty()
 
+    await flushStateSnapshot()
     res.json({ success: true, streamId: stream.id })
   } catch (error) {
     next(error)
@@ -2223,7 +2419,7 @@ app.post('/api/calls', authenticateToken, (req, res, next) => {
     const roomName = req.body.roomName || `call-${Date.now()}`
 
     const call = {
-      id: String(calls.size + 1),
+      id: callIds.next(),
       callerWallet: req.walletAddress,
       recipientWallet: wallet,
       roomName,
@@ -2262,7 +2458,7 @@ app.post('/api/contracts', authenticateToken, (req, res, next) => {
     const cancellationPolicy = String(req.body.cancellationPolicy || 'none').toLowerCase()
 
     const contract = {
-      id: String(engagementContracts.size + 1),
+      id: contractIds.next(),
       clientWallet: req.walletAddress,
       expertWallet,
       scope,
@@ -2303,6 +2499,35 @@ app.get('/api/contracts/:id', authenticateToken, (req, res, next) => {
   }
 })
 
+app.get('/api/contracts/:id/outcome-assertions', authenticateToken, (req, res, next) => {
+  try {
+    const contract = engagementContracts.get(req.params.id)
+    if (!contract) throw new NotFoundError('Contract')
+    if (contract.clientWallet !== req.walletAddress && contract.expertWallet !== req.walletAddress) {
+      throw new AuthorizationError('Cannot view outcome assertions')
+    }
+    res.json({ success: true, assertions: summarizeOutcomeAssertions(contract) })
+  } catch (error) {
+    next(error)
+  }
+})
+
+app.post('/api/contracts/:id/outcome-assertions', authenticateToken, async (req, res, next) => {
+  try {
+    const contract = engagementContracts.get(req.params.id)
+    if (!contract) throw new NotFoundError('Contract')
+    if (contract.clientWallet !== req.walletAddress && contract.expertWallet !== req.walletAddress) {
+      throw new AuthorizationError('Cannot assert outcome for this contract')
+    }
+    const created = recordOutcomeAssertion(contract, req.walletAddress, req.body.outcome, nowIso())
+    if (created) markStateDirty()
+    await flushStateSnapshot()
+    res.json({ success: true, created, assertions: summarizeOutcomeAssertions(contract) })
+  } catch (error) {
+    next(error)
+  }
+})
+
 app.post('/api/contracts/:id/close', authenticateToken, async (req, res, next) => {
   try {
     const contract = engagementContracts.get(req.params.id)
@@ -2325,12 +2550,14 @@ app.post('/api/contracts/:id/close', authenticateToken, async (req, res, next) =
 
     const paidMinutes = Number(req.body.paidMinutes || 0)
 
+    const reputationEventId = reputationEventIds.next()
+    const enqueueWebhooks = prepareWebhookDeliveries('contract.closed')
     contract.status = 'closed'
     contract.outcome = outcome
     contract.closedAt = nowIso()
 
     const reputationEvent = {
-      id: String(reputationEvents.length + 1),
+      id: reputationEventId,
       wallet: contract.expertWallet,
       sessionId: null,
       streamId: req.body.streamId ? String(req.body.streamId) : null,
@@ -2348,7 +2575,7 @@ app.post('/api/contracts/:id/close', authenticateToken, async (req, res, next) =
 
     markStateDirty()
 
-    await enqueueWebhookDeliveries('contract.closed', {
+    const deliveryIds = enqueueWebhooks({
       contractId: contract.id,
       outcome,
       expertWallet: contract.expertWallet,
@@ -2356,6 +2583,7 @@ app.post('/api/contracts/:id/close', authenticateToken, async (req, res, next) =
       closedAt: contract.closedAt
     })
 
+    await flushProducedWebhooks(deliveryIds)
     res.json({ success: true, contract, reputationEvent })
   } catch (error) {
     next(error)
@@ -2382,11 +2610,12 @@ app.post('/api/contracts/:id/dispute', authenticateToken, async (req, res, next)
       throw new ValidationError('reason is required')
     }
 
+    const enqueueWebhooks = prepareWebhookDeliveries('contract.disputed')
     contract.status = 'disputed'
     contract.disputeReason = reason
     markStateDirty()
 
-    await enqueueWebhookDeliveries('contract.disputed', {
+    const deliveryIds = enqueueWebhooks({
       contractId: contract.id,
       reason,
       expertWallet: contract.expertWallet,
@@ -2394,6 +2623,7 @@ app.post('/api/contracts/:id/dispute', authenticateToken, async (req, res, next)
       disputedAt: nowIso()
     })
 
+    await flushProducedWebhooks(deliveryIds)
     res.json({ success: true, contract })
   } catch (error) {
     next(error)
@@ -2419,7 +2649,7 @@ app.post('/api/trust/signals', authenticateToken, requireScopes('admin:*'), (req
     }
 
     const signal = {
-      id: String(trustSignals.size + 1),
+      id: trustSignalIds.next(),
       wallet,
       type,
       severity,
@@ -2685,32 +2915,9 @@ app.get('/metrics', authenticateToken, requireScopes('ops:*'), (req, res) => {
   res.type('text/plain; version=0.0.4').send(`${lines.join('\n')}\n`)
 })
 
-app.post('/api/ops/chains/enable', authenticateToken, requireScopes('ops:*'), (req, res, next) => {
+app.post('/api/ops/chains/enable', authenticateToken, requireScopes('admin:*'), (req, res, next) => {
   try {
-    const chainId = Number.parseInt(req.body.chainId, 10)
-    if (!Number.isFinite(chainId)) {
-      throw new ValidationError('Chain id must be an integer')
-    }
-
-    const reliability = computeReliabilityMetrics()
-    if (reliability.totalStreams < config.payments.reliabilityMinSamples) {
-      throw new AppError(
-        `Insufficient reliability evidence: ${reliability.totalStreams} streams < ${config.payments.reliabilityMinSamples} required`,
-        409
-      )
-    }
-
-    if (reliability.reliabilityPct < config.payments.reliabilityTargetPct) {
-      throw new AppError(`Reliability target not met: ${reliability.reliabilityPct}% < ${config.payments.reliabilityTargetPct}%`, 409)
-    }
-
-    chainRegistry.set(String(chainId), {
-      enabled: true,
-      reason: req.body.reason || 'reliability gate passed',
-      enabledAt: nowIso()
-    })
-
-    res.json({ success: true, chainId, reliability })
+    throw new AppError('Chain expansion is disabled pending verified settlement and reliability evidence', 503)
   } catch (error) {
     next(error)
   }
@@ -2720,14 +2927,14 @@ app.get('/api/ops/chains', authenticateToken, requireScopes('ops:*'), (req, res)
   res.json({ success: true, chains: Object.fromEntries(chainRegistry.entries()) })
 })
 
-app.post('/api/ops/queue/jobs', authenticateToken, requireScopes('ops:*'), (req, res, next) => {
+app.post('/api/ops/queue/jobs', authenticateToken, requireScopes('ops:*'), async (req, res, next) => {
   try {
     const type = String(req.body.type || '').trim()
     if (!type) {
       throw new ValidationError('Job type is required')
     }
 
-    const id = String(queueJobs.size + 1)
+    const id = queueJobIds.next()
     const job = {
       id,
       ownerWallet: req.walletAddress,
@@ -2742,49 +2949,68 @@ app.post('/api/ops/queue/jobs', authenticateToken, requireScopes('ops:*'), (req,
     queueJobs.set(id, job)
     markStateDirty()
 
+    await flushStateSnapshot()
     res.json({ success: true, job })
   } catch (error) {
     next(error)
   }
 })
 
-app.post('/api/ops/queue/process', authenticateToken, requireScopes('ops:*'), (req, res) => {
-  const results = []
-  const isAdmin = hasScope(safeArray(req.scopes), 'admin:*')
+app.post('/api/ops/queue/process', authenticateToken, requireScopes('ops:*'), async (req, res, next) => {
+  try {
+    const { limit, afterId } = parseBatchRequest(req.body, 'job')
+    const results = []
+    const isAdmin = hasScope(safeArray(req.scopes), 'admin:*')
+    const page = selectNumericPage(queueJobs, 'queue jobs', {
+      limit, afterId,
+      eligible: (job) => ['pending', 'failed'].includes(job.status) && canManageQueueJob(job, req.walletAddress, isAdmin)
+    })
 
-  for (const job of queueJobs.values()) {
-    if (!['pending', 'failed'].includes(job.status)) continue
-    if (!canManageQueueJob(job, req.walletAddress, isAdmin)) continue
+    for (const job of page.records) {
 
-    job.attempts += 1
-    job.updatedAt = nowIso()
-    job.status = 'processing'
+      job.attempts += 1
+      job.updatedAt = nowIso()
+      job.status = 'processing'
 
-    try {
-      if (job.type === 'reconcile_stream') {
-        const stream = paymentStreams.get(String(job.payload.streamId))
-        if (!stream) {
-          throw new Error('stream_missing')
+      try {
+        if (job.type === 'reconcile_stream') {
+          const stream = paymentStreams.get(String(job.payload.streamId))
+          if (!stream || (!isAdmin && stream.senderWallet !== req.walletAddress && stream.recipientWallet !== req.walletAddress)) {
+            throw new Error('stream_missing_or_forbidden')
+          }
+          const inspection = inspectStream(stream)
+          if (inspection.manualReview) {
+            job.status = 'manual_review'
+            job.lastError = inspection.reasons.join(',')
+            results.push({ id: job.id, status: job.status, error: job.lastError })
+            continue
+          }
+          if (!inspection.consistent) {
+            throw new Error(inspection.reasons.join(','))
+          }
+        } else {
+          throw new Error('unsupported_job_type')
         }
-        if (stream.withdrawn > calculateStreamedAmount(stream)) {
-          throw new Error('withdrawn_exceeds_streamed')
-        }
+
+        job.status = 'completed'
+        job.lastError = null
+        results.push({ id: job.id, status: job.status })
+      } catch (error) {
+        job.status = job.attempts >= job.maxAttempts ? 'dead' : 'failed'
+        job.lastError = error.message
+        results.push({ id: job.id, status: job.status, error: job.lastError })
       }
-
-      job.status = 'completed'
-      results.push({ id: job.id, status: job.status })
-    } catch (error) {
-      job.status = job.attempts >= job.maxAttempts ? 'dead' : 'failed'
-      job.lastError = error.message
-      results.push({ id: job.id, status: job.status, error: job.lastError })
     }
-  }
 
-  if (results.length > 0) {
-    markStateDirty()
-  }
+    if (results.length > 0) {
+      markStateDirty()
+    }
 
-  res.json({ success: true, processed: results.length, results })
+    await flushStateSnapshot()
+    res.json({ success: true, processed: results.length, nextCursor: page.nextCursor, results })
+  } catch (error) {
+    next(error)
+  }
 })
 
 app.get('/api/ops/queue/jobs', authenticateToken, requireScopes('ops:*'), (req, res) => {
@@ -2793,7 +3019,7 @@ app.get('/api/ops/queue/jobs', authenticateToken, requireScopes('ops:*'), (req, 
   res.json({ success: true, count: jobs.length, jobs })
 })
 
-app.post('/api/ops/queue/jobs/:jobId/retry', authenticateToken, requireScopes('ops:*'), (req, res, next) => {
+app.post('/api/ops/queue/jobs/:jobId/retry', authenticateToken, requireScopes('ops:*'), async (req, res, next) => {
   try {
     const job = queueJobs.get(String(req.params.jobId))
     if (!job) {
@@ -2805,7 +3031,13 @@ app.post('/api/ops/queue/jobs/:jobId/retry', authenticateToken, requireScopes('o
       throw new AuthorizationError('Cannot retry this queue job')
     }
 
-    if (!['failed', 'dead'].includes(job.status)) {
+    if (job.status === 'manual_review') {
+      const stream = job.type === 'reconcile_stream' ? paymentStreams.get(String(job.payload?.streamId)) : null
+      if (!stream || (!isAdmin && stream.senderWallet !== req.walletAddress && stream.recipientWallet !== req.walletAddress) ||
+          inspectStream(stream).manualReview) {
+        throw new ConflictError('Job still requires manual review')
+      }
+    } else if (!['failed', 'dead'].includes(job.status)) {
       throw new ConflictError(`Queue job in ${job.status} state cannot be retried`)
     }
 
@@ -2816,58 +3048,90 @@ app.post('/api/ops/queue/jobs/:jobId/retry', authenticateToken, requireScopes('o
     queueJobs.set(job.id, job)
     markStateDirty()
 
+    await flushStateSnapshot()
     res.json({ success: true, job })
   } catch (error) {
     next(error)
   }
 })
 
-app.post('/api/ops/reconciliation/run', authenticateToken, requireScopes('ops:*'), (req, res) => {
-  const report = []
-
-  for (const stream of paymentStreams.values()) {
-    const streamed = calculateStreamedAmount(stream)
-    const status = {
-      streamId: stream.id,
-      confirmationState: stream.confirmationState,
-      consistent: true,
-      reasons: []
-    }
-
-    if (stream.withdrawn > streamed) {
-      status.consistent = false
-      status.reasons.push('withdrawn_exceeds_streamed')
-    }
-
-    if (stream.confirmationState === 'reflected' && !stream.includedAt) {
-      status.consistent = false
-      status.reasons.push('reflected_without_inclusion')
-    }
-
-    report.push(status)
-
-    if (!status.consistent) {
-      const jobId = String(queueJobs.size + 1)
-      queueJobs.set(jobId, {
-        id: jobId,
-        ownerWallet: null,
-        type: 'reconcile_stream',
-        payload: { streamId: stream.id },
-        status: 'pending',
-        attempts: 0,
-        maxAttempts: 3,
-        createdAt: nowIso(),
-        updatedAt: nowIso()
-      })
-      markStateDirty()
-    }
+function parseBatchRequest(body, kind) {
+  const limit = body.limit == null ? 25 : body.limit
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+    throw new ValidationError('limit must be an integer between 1 and 100')
   }
+  const cursor = body.cursor
+  if (cursor != null && (typeof cursor !== 'string' || !/^[1-9]\d*$/.test(cursor) || !Number.isSafeInteger(Number(cursor)))) {
+    throw new ValidationError(`cursor must be a positive ${kind} ID string`)
+  }
+  return { limit, afterId: cursor == null ? 0 : Number(cursor) }
+}
 
-  const inconsistent = report.filter((item) => item.consistent === false).length
-  res.json({ success: true, total: report.length, inconsistent, report })
+app.post('/api/ops/reconciliation/run', authenticateToken, requireScopes('ops:*'), async (req, res, next) => {
+  try {
+    const { limit, afterId } = parseBatchRequest(req.body, 'stream')
+    const isAdmin = hasScope(safeArray(req.scopes), 'admin:*')
+    const report = []
+    const changes = []
+    const page = selectNumericPage(paymentStreams, 'streams', {
+      limit, afterId,
+      eligible: (stream) => isAdmin || stream.senderWallet === req.walletAddress || stream.recipientWallet === req.walletAddress
+    })
+    const pageIds = new Set(page.records.map((stream) => stream.id))
+    const openJobs = new Map()
+    for (const job of queueJobs.values()) {
+      if (job.ownerWallet == null && job.type === 'reconcile_stream' && job.status !== 'completed' && job.payload?.streamId != null) {
+        const streamId = String(job.payload.streamId)
+        if (pageIds.has(streamId) && !openJobs.has(streamId)) openJobs.set(streamId, job)
+      }
+    }
+    for (const stream of page.records) {
+      const status = inspectStream(stream)
+      report.push(status)
+      const existing = openJobs.get(String(stream.id))
+      changes.push({ stream, status, existing })
+    }
+
+    const ids = queueJobIds.reserve(changes.filter(({ status, existing }) => !status.consistent && !existing).length)
+    let idIndex = 0
+    for (const { stream, status, existing } of changes) {
+      if (!status.consistent) {
+        if (!existing) {
+          const jobId = ids[idIndex++]
+          queueJobs.set(jobId, {
+            id: jobId, ownerWallet: null, type: 'reconcile_stream',
+            payload: { streamId: stream.id }, status: status.manualReview ? 'manual_review' : 'pending',
+            attempts: 0, maxAttempts: 3, lastError: status.reasons.join(','),
+            createdAt: nowIso(), updatedAt: nowIso()
+          })
+          markStateDirty()
+        } else {
+          const nextStatus = status.manualReview ? 'manual_review' : existing.status === 'manual_review' ? 'pending' : existing.status
+          const lastError = status.reasons.join(',')
+          if (existing.status !== nextStatus || existing.lastError !== lastError) {
+            existing.status = nextStatus
+            existing.lastError = lastError
+            existing.updatedAt = nowIso()
+            markStateDirty()
+          }
+        }
+      } else if (existing) {
+        existing.status = 'completed'
+        existing.lastError = null
+        existing.updatedAt = nowIso()
+        markStateDirty()
+      }
+    }
+
+    const inconsistent = report.filter((item) => item.consistent === false).length
+    await flushStateSnapshot()
+    res.json({ success: true, total: report.length, inconsistent, nextCursor: page.nextCursor, report })
+  } catch (error) {
+    next(error)
+  }
 })
 
-app.post('/api/extensions/hooks', authenticateToken, requireScopes('extensions:*'), (req, res, next) => {
+app.post('/api/extensions/hooks', authenticateToken, requireScopes('extensions:*'), async (req, res, next) => {
   try {
     const event = String(req.body.event || '').trim()
     if (!event) {
@@ -2879,7 +3143,7 @@ app.post('/api/extensions/hooks', authenticateToken, requireScopes('extensions:*
       throw new ValidationError('callbackUrl is required')
     }
 
-    const id = String(extensionHooks.size + 1)
+    const id = extensionHookIds.next()
     const hook = {
       id,
       ownerWallet: req.walletAddress,
@@ -2890,6 +3154,7 @@ app.post('/api/extensions/hooks', authenticateToken, requireScopes('extensions:*
     extensionHooks.set(id, hook)
     markStateDirty()
 
+    await flushStateSnapshot()
     res.json({ success: true, hook })
   } catch (error) {
     next(error)
@@ -2899,18 +3164,26 @@ app.post('/api/extensions/hooks', authenticateToken, requireScopes('extensions:*
 app.post('/api/ops/webhooks/process', authenticateToken, requireScopes('ops:*'), async (req, res, next) => {
   try {
     const dryRun = req.body.dryRun !== false
+    const limit = req.body.limit == null ? 25 : req.body.limit
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+      throw new ValidationError('limit must be an integer between 1 and 100')
+    }
+    const cursor = req.body.cursor
+    if (cursor != null && (typeof cursor !== 'string' || !/^[1-9]\d*$/.test(cursor) || !Number.isSafeInteger(Number(cursor)))) {
+      throw new ValidationError('cursor must be a positive delivery ID string')
+    }
     const isAdmin = hasScope(safeArray(req.scopes), 'admin:*')
-    const results = await processWebhookDeliveries({
-      dryRun,
+    const { results, nextCursor } = await processWebhookDeliveries({
+      dryRun, limit, afterId: cursor == null ? 0 : Number(cursor),
       canProcessDelivery: (delivery) => isAdmin || getDeliveryOwnerWallet(delivery) === req.walletAddress
     })
-    res.json({ success: true, dryRun, processed: results.length, results })
+    res.json({ success: true, dryRun, processed: results.filter((result) => result.status !== 'blocked').length, blocked: results.filter((result) => result.status === 'blocked').length, nextCursor, results })
   } catch (error) {
     next(error)
   }
 })
 
-app.post('/api/ops/webhooks/deliveries/:deliveryId/retry', authenticateToken, requireScopes('ops:*'), (req, res, next) => {
+app.post('/api/ops/webhooks/deliveries/:deliveryId/retry', authenticateToken, requireScopes('ops:*'), async (req, res, next) => {
   try {
     const delivery = webhookDeliveries.get(String(req.params.deliveryId))
     if (!delivery) {
@@ -2922,18 +3195,36 @@ app.post('/api/ops/webhooks/deliveries/:deliveryId/retry', authenticateToken, re
       throw new AuthorizationError('Cannot retry this webhook delivery')
     }
 
+    if (activeWebhookDeliveries.has(delivery.id)) {
+      throw new ConflictError('Webhook delivery is still being processed')
+    }
+
     if (!['failed', 'dead'].includes(delivery.status)) {
       throw new ConflictError(`Webhook delivery in ${delivery.status} state cannot be retried`)
     }
 
-    delivery.status = 'pending'
-    delivery.attempts = 0
-    delivery.lastError = null
-    delivery.updatedAt = nowIso()
-    webhookDeliveries.set(delivery.id, delivery)
-    markStateDirty()
-
-    res.json({ success: true, delivery })
+    activeWebhookDeliveries.add(delivery.id)
+    const previous = {
+      status: delivery.status, attempts: delivery.attempts,
+      lastError: delivery.lastError, updatedAt: delivery.updatedAt
+    }
+    try {
+      delivery.status = 'pending'
+      delivery.attempts = 0
+      delivery.lastError = null
+      delivery.updatedAt = nowIso()
+      markStateDirty()
+      try {
+        await flushStateSnapshot()
+      } catch (error) {
+        Object.assign(delivery, previous)
+        markStateDirty()
+        throw error
+      }
+      res.json({ success: true, delivery })
+    } finally {
+      activeWebhookDeliveries.delete(delivery.id)
+    }
   } catch (error) {
     next(error)
   }
@@ -2979,19 +3270,8 @@ app.get('/api/ledger/:wallet', authenticateToken, (req, res, next) => {
   }
 })
 
-app.post('/api/ops/ledger/reconcile', authenticateToken, requireScopes('ops:*'), (req, res) => {
-  const credited = []
-  for (const stream of paymentStreams.values()) {
-    if (stream.confirmationState === 'reflected') {
-      applyLedgerDelta(stream.recipientWallet, stream.chainId, { settled: stream.amount })
-      const senderEntry = getLedgerEntry(stream.senderWallet, stream.chainId)
-      senderEntry.settledBalance = Math.max(0, senderEntry.settledBalance - stream.amount)
-      senderEntry.updatedAt = nowIso()
-      credited.push({ streamId: stream.id, amount: stream.amount, currency: stream.token, chainId: stream.chainId })
-    }
-  }
-  markStateDirty()
-  res.json({ success: true, reconciled: credited.length, entries: credited })
+app.post('/api/ops/ledger/reconcile', authenticateToken, requireScopes('admin:*'), (req, res, next) => {
+  next(new AppError('Ledger reconciliation is disabled pending accounting and settlement verification', 503))
 })
 
 // ── Payment Disputes ─────────────────────────────────────────────────────────
@@ -3014,6 +3294,7 @@ app.post('/api/payments/streams/:streamId/dispute', authenticateToken, (req, res
       throw new ValidationError('reason is required')
     }
 
+    const signalId = trustSignalIds.next()
     stream.disputeState = {
       status: 'open',
       reason,
@@ -3025,7 +3306,6 @@ app.post('/api/payments/streams/:streamId/dispute', authenticateToken, (req, res
 
     learnFromStreamOutcome(stream, true)
 
-    const signalId = String(trustSignals.size + 1)
     const counterparty = req.walletAddress === stream.senderWallet ? stream.recipientWallet : stream.senderWallet
     trustSignals.set(signalId, {
       id: signalId,
@@ -3132,7 +3412,7 @@ app.put('/api/profiles/:wallet/availability', authenticateToken, (req, res, next
 
 const VALID_IDENTITY_PLATFORMS = ['ens', 'github', 'twitter', 'linkedin', 'farcaster']
 
-app.post('/api/identity/link', authenticateToken, (req, res, next) => {
+app.post('/api/identity/link', authenticateToken, async (req, res, next) => {
   try {
     const platform = String(req.body.platform || '').toLowerCase()
     if (!VALID_IDENTITY_PLATFORMS.includes(platform)) {
@@ -3155,7 +3435,7 @@ app.post('/api/identity/link', authenticateToken, (req, res, next) => {
     }
 
     const link = {
-      id: String(identityLinks.size + 1),
+      id: identityLinkIds.next(),
       wallet: req.walletAddress,
       platform,
       handle,
@@ -3164,6 +3444,7 @@ app.post('/api/identity/link', authenticateToken, (req, res, next) => {
 
     identityLinks.set(link.id, link)
     markStateDirty()
+    await flushStateSnapshot()
     res.json({ success: true, link })
   } catch (error) {
     next(error)
@@ -3180,7 +3461,7 @@ app.get('/api/identity/:wallet', (req, res, next) => {
   }
 })
 
-app.delete('/api/identity/:id', authenticateToken, (req, res, next) => {
+app.delete('/api/identity/:id', authenticateToken, async (req, res, next) => {
   try {
     const link = identityLinks.get(req.params.id)
     if (!link) {
@@ -3189,8 +3470,10 @@ app.delete('/api/identity/:id', authenticateToken, (req, res, next) => {
     if (link.wallet !== req.walletAddress) {
       throw new AuthorizationError('Cannot remove another wallet\'s identity link')
     }
+    identityLinkIds.initialize()
     identityLinks.delete(req.params.id)
     markStateDirty()
+    await flushStateSnapshot()
     res.json({ success: true, removed: req.params.id })
   } catch (error) {
     next(error)
@@ -3230,7 +3513,7 @@ app.post('/api/sessions/artifacts', authenticateToken, (req, res, next) => {
     }
 
     const artifact = {
-      id: String(sessionArtifacts.size + 1),
+      id: artifactIds.next(),
       threadId,
       authorWallet: req.walletAddress,
       type,
@@ -3333,73 +3616,122 @@ app.use((error, req, res, next) => {
 })
 
 let server = null
+let stateLock = null
 
 export async function startServer() {
-  const snapshot = await loadStateSnapshot(config.state.filePath)
-  restoreState(snapshot)
-
-  if (!chainVerifier && config.chain.rpcUrl) {
-    chainVerifier = new ChainVerifier(new JsonRpcProvider(config.chain.rpcUrl), { minConfirmations: config.chain.minConfirmations })
-  }
-
-  await initializeDatabase().catch((error) => {
-    logger.error('Database initialization failed', error)
-    throw error
-  })
-
-  const reviewInterval = Number(process.env.LEARNING_REVIEW_INTERVAL_MS || 3600000)
-  if (!reviewTimer && reviewInterval > 0) {
-    reviewTimer = setInterval(runSelfReview, reviewInterval)
-    reviewTimer.unref()
-  }
-
-  if (!stateFlushTimer) {
-
-    stateFlushTimer = setInterval(() => {
-      flushStateSnapshot(false).catch((error) => {
-        logger.error('State snapshot flush failed', error)
-      })
-    }, config.state.flushIntervalMs)
-  }
-
-  server = app.listen(config.server.port, config.server.host, () => {
-    logger.info('PayTray backend skeleton started', {
-
-      host: config.server.host,
-      port: config.server.port,
-      environment: config.env
-
+  if (config.state.exclusiveLock) stateLock = await acquireStateLock(config.state.filePath)
+  try {
+    const snapshot = await loadStateSnapshot(config.state.filePath, {
+      requireExisting: config.state.requireExisting,
+      requireV2: config.state.requireV2,
+      validateRecordIds: config.state.validateRecordIds
     })
-  })
+    restoreState(snapshot)
+
+    if (!chainVerifier && config.chain.rpcUrl) {
+      chainVerifier = new ChainVerifier(new JsonRpcProvider(config.chain.rpcUrl), { minConfirmations: config.chain.minConfirmations })
+    }
+
+    await initializeDatabase().catch((error) => {
+      logger.error('Database initialization failed', error)
+      throw error
+    })
+
+    const reviewInterval = Number(process.env.LEARNING_REVIEW_INTERVAL_MS || 3600000)
+    if (!reviewTimer && reviewInterval > 0) {
+      reviewTimer = setInterval(runSelfReview, reviewInterval)
+      reviewTimer.unref()
+    }
+
+    if (!stateFlushTimer) {
+      stateFlushTimer = setInterval(() => {
+        flushStateSnapshot(false).catch((error) => {
+          logger.error('State snapshot flush failed', error)
+        })
+      }, config.state.flushIntervalMs)
+    }
+
+    await new Promise((resolve, reject) => {
+      server = app.listen(config.server.port, config.server.host, () => {
+        server.removeListener('error', reject)
+        logger.info('PayTray backend skeleton started', {
+          host: config.server.host,
+          port: server.address().port,
+          environment: config.env
+        })
+        resolve()
+      })
+      server.once('error', reject)
+    })
+  } catch (error) {
+    if (stateFlushTimer) clearInterval(stateFlushTimer)
+    if (reviewTimer) clearInterval(reviewTimer)
+    stateFlushTimer = null
+    reviewTimer = null
+    try {
+      await closeDatabase()
+    } catch (closeError) {
+      throw new AggregateError([error, closeError], 'Startup failed and database cleanup failed; state lock retained')
+    }
+    if (stateLock) {
+      try {
+        await stateLock.release()
+        stateLock = null
+      } catch (releaseError) {
+        throw new AggregateError([error, releaseError], 'Startup failed and state lock release failed')
+      }
+    }
+    throw error
+  }
 }
 
-process.on('SIGTERM', async () => {
-  if (server) {
-    server.close(async () => {
-      if (stateFlushTimer) {
-        clearInterval(stateFlushTimer)
-        stateFlushTimer = null
+let shutdownPromise = null
+function shutdown() {
+  if (!server) return
+  if (shutdownPromise) return shutdownPromise
+  if (stateFlushTimer) clearInterval(stateFlushTimer)
+  if (reviewTimer) clearInterval(reviewTimer)
+  stateFlushTimer = null
+  reviewTimer = null
+  shutdownPromise = (async () => {
+    let failed = false
+    try {
+      await new Promise((resolve, reject) => {
+        server.close((error) => error ? reject(error) : resolve())
+        server.closeIdleConnections()
+      })
+    } catch (error) {
+      failed = true
+      logger.error('HTTP server shutdown failed', error)
+    }
+    try {
+      await flushStateSnapshot(true)
+    } catch (error) {
+      failed = true
+      logger.error('Final state snapshot flush failed', error)
+    }
+    try {
+      await closeDatabase()
+    } catch (error) {
+      failed = true
+      logger.error('Database shutdown failed', error)
+    }
+    if (stateLock && !failed) {
+      try {
+        await stateLock.release()
+        stateLock = null
+      } catch (error) {
+        failed = true
+        logger.error('State lock release failed', error)
       }
-      await flushStateSnapshot(true).catch(() => {})
-      await closeDatabase().catch(() => {})
-      process.exit(0)
-    })
-  }
-})
+    }
+    process.exitCode = failed ? 1 : 0
+  })()
+  return shutdownPromise
+}
 
-process.on('SIGINT', async () => {
-  if (server) {
-    server.close(async () => {
-      if (stateFlushTimer) {
-        clearInterval(stateFlushTimer)
-        stateFlushTimer = null
-      }
-      await flushStateSnapshot(true).catch(() => {})
-      await closeDatabase().catch(() => {})
-      process.exit(0)
-    })
-  }
-})
+process.on('SIGTERM', shutdown)
+process.on('SIGINT', shutdown)
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   startServer().catch((error) => {

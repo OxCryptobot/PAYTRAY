@@ -105,9 +105,15 @@ export const schemas = {
       if (!Array.isArray(value)) {
         throw new ValidationError('Expertise must be an array')
       }
+      if (value.length > 50) {
+        throw new ValidationError('Expertise must contain at most 50 items')
+      }
       return value.map((item) => {
         if (typeof item !== 'string' || !item.trim()) {
           throw new ValidationError('Expertise items must be non-empty strings')
+        }
+        if (item.trim().length > 128) {
+          throw new ValidationError('Expertise items must be at most 128 characters')
         }
         return item.trim()
       })

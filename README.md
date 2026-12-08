@@ -153,7 +153,7 @@ The backend currently exposes stable Phase 1 skeleton contracts under `packages/
 	- A process-local cache holds up to 1,024 recently used expertise and bio strings and their vectors; strings over 1,000 characters are not cached. Cached text may remain in memory until eviction or process restart, even after a profile is edited or deleted. Discovery still scans all profiles.
 	- `GET /api/intelligence/learning/status` exposes `mode: experimental_only` and model diagnostics; rollback affects only the experimental model.
 	- `POST /api/intelligence/learning/review` and an hourly timer (`LEARNING_REVIEW_INTERVAL_MS`) report staleness without reusing old observations for a new promotion.
-	- `GET /metrics` (requires `ops:*`) exports Prometheus-format gauges.
+	- `GET /metrics` (requires `ops:*`) exports Prometheus-format gauges. `ops/prometheus-alerts.yml` holds untuned example alert rules for them; they are not deployed or evaluated by this repo.
 	- See `SYSTEM_REPORT.md` for the full system report and gap register.
 
 The old peerstream implementation, deployment cruft, and unrelated application surface have been removed so the team can build forward from a clean baseline.

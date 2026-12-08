@@ -2684,6 +2684,14 @@ app.post('/api/trust/signals/:id/resolve', authenticateToken, requireScopes('adm
   }
 })
 
+// Learned models are built from unverified client-reported outcomes, so model mutation is off in production unless explicitly enabled.
+function requireLearningMutation(req, res, next) {
+  const flag = process.env.LEARNING_MUTATION_ENABLED
+  const enabled = flag === undefined ? process.env.NODE_ENV !== 'production' : flag === 'true'
+  if (!enabled) return next(new AuthorizationError('Learning model mutation is disabled'))
+  next()
+}
+
 app.get('/api/intelligence/learning/status', authenticateToken, requireScopes('intelligence:*'), (req, res) => {
   res.json({ success: true, mode: 'experimental_only', features: FEATURES, learning: learner.status(), activeWeights: rankingModel.weights, risk: { features: RISK_FEATURES, learning: riskLearner.status() }, selfReview })
 })
@@ -2692,7 +2700,7 @@ app.post('/api/intelligence/learning/review', authenticateToken, requireScopes('
   res.json({ success: true, selfReview: runSelfReview() })
 })
 
-app.post('/api/intelligence/learning/rollback', authenticateToken, requireScopes('intelligence:*'), (req, res, next) => {
+app.post('/api/intelligence/learning/rollback', authenticateToken, requireScopes('intelligence:*'), requireLearningMutation, (req, res, next) => {
   try {
     if (!learner.rollback()) {
       throw new ConflictError('No previous model version available to roll back to')
@@ -2704,7 +2712,7 @@ app.post('/api/intelligence/learning/rollback', authenticateToken, requireScopes
   }
 })
 
-app.post('/api/intelligence/ranking/train', authenticateToken, requireScopes('intelligence:*'), (req, res, next) => {
+app.post('/api/intelligence/ranking/train', authenticateToken, requireScopes('intelligence:*'), requireLearningMutation, (req, res, next) => {
   try {
     const model = trainRankingModelFromOutcomes()
     res.json({ success: true, model })

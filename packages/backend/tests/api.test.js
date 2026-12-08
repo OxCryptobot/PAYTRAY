@@ -1034,6 +1034,19 @@ describe('PayTray backend skeleton', () => {
     expect(assistResponse.status).toBe(200)
     expect(assistResponse.body.assistance.goals.length).toBeGreaterThan(0)
 
+    process.env.LEARNING_MUTATION_ENABLED = 'false'
+    try {
+      for (const path of ['/api/intelligence/ranking/train', '/api/intelligence/learning/rollback']) {
+        const gated = await request(app)
+          .post(path)
+      .set('Authorization', `Bearer ${token}`)
+          .send({})
+        expect(gated.status).toBe(403)
+      }
+    } finally {
+      delete process.env.LEARNING_MUTATION_ENABLED
+    }
+
     const trainResponse = await request(app)
       .post('/api/intelligence/ranking/train')
       .set('Authorization', `Bearer ${token}`)

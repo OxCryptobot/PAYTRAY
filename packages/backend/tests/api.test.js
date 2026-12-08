@@ -70,6 +70,40 @@ async function createWalletVerifyChallenge(walletAddress, chainId = 8453) {
 }
 
 describe('PayTray backend skeleton', () => {
+  it('disables model mutations by default in production while preserving model reads and evaluation', async () => {
+    const previousNodeEnv = process.env.NODE_ENV
+    const previousMutationFlag = process.env.LEARNING_MUTATION_ENABLED
+    const token = await loginWallet(Wallet.createRandom())
+    process.env.NODE_ENV = 'production'
+    delete process.env.LEARNING_MUTATION_ENABLED
+
+    try {
+      for (const path of ['/api/intelligence/ranking/train', '/api/intelligence/learning/rollback']) {
+        const response = await request(app)
+          .post(path)
+          .set('Authorization', `Bearer ${token}`)
+          .send({})
+        expect(response.status).toBe(403)
+      }
+
+      expect((await request(app)
+        .get('/api/intelligence/learning/status')
+        .set('Authorization', `Bearer ${token}`)).status).toBe(200)
+      expect((await request(app)
+        .get('/api/intelligence/ranking/model')
+        .set('Authorization', `Bearer ${token}`)).status).toBe(200)
+      expect((await request(app)
+        .post('/api/intelligence/ranking/evaluate')
+        .set('Authorization', `Bearer ${token}`)
+        .send({})).status).toBe(200)
+    } finally {
+      if (previousNodeEnv === undefined) delete process.env.NODE_ENV
+      else process.env.NODE_ENV = previousNodeEnv
+      if (previousMutationFlag === undefined) delete process.env.LEARNING_MUTATION_ENABLED
+      else process.env.LEARNING_MUTATION_ENABLED = previousMutationFlag
+    }
+  })
+
   it('returns health status', async () => {
     const response = await request(app).get('/health')
 

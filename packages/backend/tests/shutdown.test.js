@@ -51,6 +51,54 @@ async function startBackend(statePath, extraEnv = {}) {
 }
 
 describe('server shutdown persistence', () => {
+  it('persists experimental ranking training on a subsequent scheduled snapshot', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'paytray-ranking-snapshot-'))
+    let server
+    try {
+      const statePath = path.join(dir, 'state.json')
+      server = await startBackend(statePath, { STATE_FLUSH_INTERVAL_MS: '100', LEARNING_MUTATION_ENABLED: 'true' })
+      const owner = Wallet.createRandom()
+      const post = (route, body, token) => fetch(`${server.url}${route}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify(body)
+      })
+      const { challenge } = await (await post('/api/auth/challenge', { wallet: owner.address })).json()
+      const login = await post('/api/auth/login', {
+        wallet: owner.address, signature: await owner.signMessage(challenge.message),
+        challengeId: challenge.id, message: challenge.message
+      })
+      expect(login.status).toBe(200)
+      const token = (await login.json()).tokens.accessToken
+      const previous = JSON.parse(await fs.readFile(statePath, 'utf8')).rankingModel.version
+      const training = await post('/api/intelligence/ranking/train', {}, token)
+      expect(training.status).toBe(200)
+      const version = (await training.json()).model.version
+      expect(version).toBe(previous + 1)
+      let savedVersion
+      const deadline = Date.now() + 5000
+      do {
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        savedVersion = JSON.parse(await fs.readFile(statePath, 'utf8')).rankingModel.version
+      } while (savedVersion !== version && Date.now() < deadline)
+      expect(savedVersion).toBe(version)
+      server.child.kill('SIGKILL')
+      expect((await server.exited).signal).toBe('SIGKILL')
+      server = await startBackend(statePath, { LEARNING_MUTATION_ENABLED: 'true' })
+      const model = await fetch(`${server.url}/api/intelligence/ranking/model`, {
+        headers: { authorization: `Bearer ${token}` }
+      })
+      expect(model.status).toBe(200)
+      expect((await model.json()).model.version).toBe(version)
+    } finally {
+      if (server && server.child.exitCode === null && server.child.signalCode === null) {
+        server.child.kill('SIGTERM')
+        await server.exited
+      }
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  }, 15000)
+
   it('persists keyed and unkeyed prototype withdrawals and deduplicates keyed retries after crashes', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'paytray-withdraw-restart-'))
     let server

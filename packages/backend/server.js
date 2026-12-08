@@ -22,7 +22,7 @@ import { getLogger, requestLogger, errorLogger } from './lib/logger.js'
 import { loadStateSnapshot, saveStateSnapshot, SnapshotWriter, SNAPSHOT_VERSION } from './lib/stateStore.js'
 import { acquireStateLock } from './lib/stateLock.js'
 import { ChallengeStore } from './lib/challengeStore.js'
-import { ArrayIdAllocator, NumericIdAllocator, StreamIdAllocator, selectNumericPage, sortedNumericRecords } from './lib/streamIds.js'
+import { ArrayIdAllocator, NumericIdAllocator, StreamIdAllocator, selectNumericPage } from './lib/streamIds.js'
 import { SelfLearningRanker, FEATURES } from './lib/learning.js'
 import { ChainVerifier } from './lib/chainVerifier.js'
 import { LEARNING_TRUST_POLICY, migrateLearningTrust } from './lib/learningTrust.js'
@@ -418,16 +418,14 @@ async function flushProducedWebhooks(ids = []) {
 
 async function processWebhookDeliveries({ dryRun = false, canProcessDelivery = null, limit = 25, afterId = 0 } = {}) {
   const results = []
-  let nextCursor = null
+  const eligible = (delivery) => delivery.status === 'pending' &&
+    !activeWebhookDeliveries.has(delivery.id) &&
+    (typeof canProcessDelivery !== 'function' || canProcessDelivery(delivery))
+  const page = selectNumericPage(webhookDeliveries, 'webhook deliveries', { afterId, limit, eligible })
 
-  for (const delivery of sortedNumericRecords(webhookDeliveries, 'webhook deliveries')) {
+  for (const delivery of page.records) {
     if (delivery.status !== 'pending' || activeWebhookDeliveries.has(delivery.id)) continue
     if (typeof canProcessDelivery === 'function' && !canProcessDelivery(delivery)) continue
-    if (Number(delivery.id) <= afterId) continue
-    if (results.length >= limit) {
-      nextCursor = results[results.length - 1].id
-      break
-    }
 
     if (dryRun) {
       const envelope = createWebhookDispatchEnvelope(delivery)
@@ -525,7 +523,7 @@ async function processWebhookDeliveries({ dryRun = false, canProcessDelivery = n
     }
   }
 
-  return { results, nextCursor }
+  return { results, nextCursor: page.nextCursor }
 }
 
 function nowSeconds() {
@@ -870,7 +868,7 @@ function assessEventTrust(event, reporterWallet) {
 }
 
 function learnFromOutcome(event, priorEventCount) {
-  if (!event.trusted) return null
+  if (!learningMutationEnabled() || !event.trusted) return null
   const session = event.sessionId ? matchSessions.get(event.sessionId) : null
   const record = profiles.get(event.wallet)
   const profile = record?.profile
@@ -908,6 +906,7 @@ function trainRankingModelFromOutcomes() {
   rankingModel.expertiseScores = expertiseScores
   rankingModel.weights = RANKING_WEIGHTS
   rankingModel.evaluation = evaluateRankingModel()
+  markStateDirty()
 
   return {
     version: rankingModel.version,
@@ -2685,10 +2684,13 @@ app.post('/api/trust/signals/:id/resolve', authenticateToken, requireScopes('adm
 })
 
 // Learned models are built from unverified client-reported outcomes, so model mutation is off in production unless explicitly enabled.
-function requireLearningMutation(req, res, next) {
+function learningMutationEnabled() {
   const flag = process.env.LEARNING_MUTATION_ENABLED
-  const enabled = flag === undefined ? process.env.NODE_ENV !== 'production' : flag === 'true'
-  if (!enabled) return next(new AuthorizationError('Learning model mutation is disabled'))
+  return flag === undefined ? process.env.NODE_ENV !== 'production' : flag === 'true'
+}
+
+function requireLearningMutation(req, res, next) {
+  if (!learningMutationEnabled()) return next(new AuthorizationError('Learning model mutation is disabled'))
   next()
 }
 

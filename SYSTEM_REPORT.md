@@ -1,6 +1,6 @@
 # PayTray System Diagnostics Report
 
-Review date: 2026-12-08. Backend only; no frontend or contracts in this repo. The prior baseline is `fdea9c7`. The GitHub CI runs for `8fd9cc4`, `c2cb332`, and `fdea9c7` completed with `action_required` and no jobs or check runs reported, so none is a pass. The reason is not established; repository Actions settings were inaccessible to this session's integration. This batch passed 240 tests locally on Node 18.20.8 and Node 26.12.1, and lint on Node 26; Node 26 is outside the supported engine range, and npm warned that its version does not support Node 18. This report is a scoped code and test review, not a production audit or proof that all gaps are closed.
+Review date: 2026-12-08. Backend only; no frontend or contracts in this repo. The prior baseline is `fdea9c7`. The GitHub CI runs for `8fd9cc4`, `c2cb332`, and `fdea9c7` completed with `action_required` and no jobs or check runs reported, so none is a pass. The reason is not established; repository Actions settings were inaccessible to this session's integration. This batch passed 242 tests locally on Node 18.20.8 and Node 26.12.1, and lint on Node 26; Node 26 is outside the supported engine range, and npm warned that its version does not support Node 18. This report is a scoped code and test review, not a production audit or proof that all gaps are closed.
 
 **Release assessment: not production-ready for real funds or autonomous decisions.** Payment confirmations do not establish settlement, historical ledger balances may already be incorrect, domain state is not transactional, and trusted training labels are unavailable.
 
@@ -87,7 +87,7 @@ Earlier versions of this report overstated the learning system. Findings from th
 | G9 | No tracing; alerts not deployed | P1 | Partial: `ops/prometheus-alerts.yml` provides untuned example rules over exported metrics (a test checks the metric names exist); nothing deploys or evaluates them, and no tracing or durable history exists | Deploy and tune alerts against real load, add OpenTelemetry tracing and durable metrics
 | G7 | Conversation assist is keyword matching | P1 | Open | LLM provider behind a flag with eval set and redaction |
 | G11 | No load or state-machine fuzz tests | P2 | CI configured but recent runs require action. Deterministic randomized tests cover snapshot structure, numeric pagination and ID allocation; they are not load or state-machine fuzz tests | Restore CI execution; add a realistic load profile and model-based state-machine tests |
-| G12 | No client | P1 | Open | Client and OpenAPI spec |
+| G12 | No client | P1 | Open: no client or OpenAPI spec. A route inventory test now pins the 15 routes reachable without a bearer token and requires scope middleware on ops/admin routes; it does not describe request or response contracts | Client and OpenAPI spec generated or checked against the route table |
 
 ## 4. Promotion criteria for learned models
 

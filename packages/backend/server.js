@@ -31,8 +31,9 @@ import { createSemanticSkillScorer } from './lib/semantic.js'
 import { recoverWebhookDelivery } from './lib/webhookRecovery.js'
 import { isWebhookDestinationAllowed } from './lib/webhookPolicy.js'
 import { createWebhookDispatcher, createWebhookNetworkPolicy, isAllowedWebhookLiteral } from './lib/webhookNetwork.js'
-import { calculateStreamedAmount, hasUnknownCancellationTime } from './lib/streamAccrual.js'
+import { calculateStreamedAmount, hasUnknownCancellationTime, hasValidWithdrawn } from './lib/streamAccrual.js'
 import { inspectStream } from './lib/reconciliation.js'
+import { computeOperationalBacklogMetrics } from './lib/operationalMetrics.js'
 import { recordOutcomeAssertion, summarizeOutcomeAssertions } from './lib/outcomeAssertions.js'
 import { JsonRpcProvider } from 'ethers'
 import {
@@ -769,37 +770,6 @@ function computeReliabilityMetrics() {
       : null,
     reliabilityPct: null,
     evidence: 'unverified_stream_states'
-  }
-}
-
-function computeOperationalBacklogMetrics() {
-  const jobs = Array.from(queueJobs.values())
-  const deliveries = Array.from(webhookDeliveries.values())
-
-  const queue = {
-    total: jobs.length,
-    pending: jobs.filter((job) => job.status === 'pending').length,
-    processing: jobs.filter((job) => job.status === 'processing').length,
-    failed: jobs.filter((job) => job.status === 'failed').length,
-    dead: jobs.filter((job) => job.status === 'dead').length,
-    manualReview: jobs.filter((job) => job.status === 'manual_review').length,
-    completed: jobs.filter((job) => job.status === 'completed').length
-  }
-
-  const webhooks = {
-    total: deliveries.length,
-    pending: deliveries.filter((delivery) => delivery.status === 'pending').length,
-    processing: deliveries.filter((delivery) => delivery.status === 'processing').length,
-    failed: deliveries.filter((delivery) => delivery.status === 'failed').length,
-    dead: deliveries.filter((delivery) => delivery.status === 'dead').length,
-    delivered: deliveries.filter((delivery) => delivery.status === 'delivered').length
-  }
-
-  return {
-    queue,
-    webhooks,
-    retryableQueueJobs: queue.failed + queue.dead,
-    retryableWebhookDeliveries: webhooks.failed + webhooks.dead
   }
 }
 
@@ -2235,6 +2205,9 @@ app.get('/api/payments/streams/:streamId/stats', authenticateToken, (req, res, n
     assertStreamAccess(stream, req.walletAddress, 'view')
 
     const streamed = calculateStreamedAmount(stream)
+    if (!hasValidWithdrawn(stream)) {
+      throw new AppError('Stream withdrawal state requires reconciliation', 503)
+    }
 
     res.json({
       success: true,
@@ -2359,7 +2332,7 @@ app.post('/api/payments/streams/:streamId/withdraw', authenticateToken, async (r
       }
     }
     const streamed = calculateStreamedAmount(stream)
-    if (!Number.isFinite(streamed) || !Number.isFinite(stream.withdrawn) || stream.withdrawn < 0 ||
+    if (!Number.isFinite(streamed) || !hasValidWithdrawn(stream) ||
         !Number.isFinite(stream.withdrawn + amount)) {
       throw new AppError('Stream withdrawal state requires reconciliation', 503)
     }
@@ -2857,7 +2830,7 @@ app.post('/api/intelligence/risk/payments/score', authenticateToken, requireScop
 app.get('/api/ops/slo', authenticateToken, requireScopes('ops:*'), (req, res) => {
   const latencyP95 = percentile(requestMetrics.latencies, 95)
   const availability = requestMetrics.total === 0 ? 100 : Number((((requestMetrics.total - requestMetrics.errors) / requestMetrics.total) * 100).toFixed(2))
-  const operations = computeOperationalBacklogMetrics()
+  const operations = computeOperationalBacklogMetrics(queueJobs.values(), webhookDeliveries.values())
 
   res.json({
     success: true,
@@ -2897,13 +2870,16 @@ app.get('/api/ops/slo', authenticateToken, requireScopes('ops:*'), (req, res) =>
 app.get('/metrics', authenticateToken, requireScopes('ops:*'), (req, res) => {
   const ranking = learner.status()
   const risk = riskLearner.status()
-  const operations = computeOperationalBacklogMetrics()
+  const operations = computeOperationalBacklogMetrics(queueJobs.values(), webhookDeliveries.values())
   const lines = [
     ['paytray_http_requests_total', requestMetrics.total],
     ['paytray_http_errors_total', requestMetrics.errors],
     ['paytray_http_latency_p95_ms', percentile(requestMetrics.latencies, 95)],
     ['paytray_retryable_queue_jobs', operations.retryableQueueJobs],
     ['paytray_retryable_webhook_deliveries', operations.retryableWebhookDeliveries],
+    ['paytray_webhook_producer_pending', operations.webhooks.producerPending],
+    ['paytray_webhook_unknown_status', operations.webhooks.unknown],
+    ['paytray_queue_unknown_status', operations.queue.unknown],
     ['paytray_ranking_model_version', ranking.version],
     ['paytray_ranking_samples', ranking.samples],
     ['paytray_ranking_live_loss', ranking.liveLoss ?? 0],

@@ -1609,6 +1609,65 @@ describe('server shutdown persistence', () => {
     }
   })
 
+  it('isolates malformed stream balances in reconciliation and refuses stats and withdrawals', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'paytray-invalid-accrual-'))
+    let server
+    try {
+      const statePath = path.join(dir, 'state.json')
+      const owner = Wallet.createRandom()
+      const wallet = owner.address.toLowerCase()
+      const stream = (id, fields) => [id, {
+        id, senderWallet: wallet, recipientWallet: wallet, status: 'active',
+        confirmationState: 'submitted', start_time: 100, stop_time: 200, amount: 10, withdrawn: 0,
+        ...fields
+      }]
+      await fs.writeFile(statePath, JSON.stringify({
+        version: 1, paymentStreams: [
+          stream('1', { amount: null }), stream('2', { withdrawn: null }),
+          stream('3', { status: 'unknown' }), stream('4', {})
+        ]
+      }))
+      server = await startBackend(statePath)
+      const post = (route, body, token) => fetch(`${server.url}${route}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify(body)
+      })
+      const { challenge } = await (await post('/api/auth/challenge', { wallet })).json()
+      const login = await post('/api/auth/login', {
+        wallet, signature: await owner.signMessage(challenge.message),
+        challengeId: challenge.id, message: challenge.message
+      })
+      expect(login.status).toBe(200)
+      const token = (await login.json()).tokens.accessToken
+      for (const id of ['1', '2', '3']) {
+        const stats = await fetch(`${server.url}/api/payments/streams/${id}/stats`, {
+          headers: { authorization: `Bearer ${token}` }
+        })
+        expect(stats.status).toBe(503)
+        expect((await post(`/api/payments/streams/${id}/withdraw`, { amount: 1 }, token)).status).toBe(503)
+      }
+      const scan = await post('/api/ops/reconciliation/run', {}, token)
+      expect(scan.status).toBe(200)
+      const { report } = await scan.json()
+      expect(report.map(({ reasons, manualReview }) => ({ reasons, manualReview }))).toEqual([
+        { reasons: ['invalid_stream_accrual'], manualReview: true },
+        { reasons: ['invalid_withdrawn'], manualReview: true },
+        { reasons: ['invalid_stream_accrual'], manualReview: true },
+        { reasons: [], manualReview: false }
+      ])
+      const snapshot = JSON.parse(await fs.readFile(statePath, 'utf8'))
+      expect(snapshot.queueJobs.map(([, job]) => job.status)).toEqual(['manual_review', 'manual_review', 'manual_review'])
+      expect(snapshot.paymentStreams.map(([, record]) => record.withdrawn)).toEqual([0, null, 0, 0])
+    } finally {
+      if (server && server.child.exitCode === null && server.child.signalCode === null) {
+        server.child.kill('SIGTERM')
+        await server.exited
+      }
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  }, 15000)
+
   it('flags legacy cancelled streams rather than calculating an invented cutoff', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'paytray-legacy-stream-'))
     let server

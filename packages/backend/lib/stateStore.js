@@ -186,6 +186,7 @@ export class SnapshotWriter {
     this.revision = 0
     this.savedRevision = 0
     this.tail = Promise.resolve()
+    this.pending = null
   }
 
   markDirty() {
@@ -193,14 +194,22 @@ export class SnapshotWriter {
   }
 
   flush(force = false) {
+    if (this.pending) {
+      this.pending.force ||= force
+      return this.pending.promise
+    }
+    const pending = { force, promise: null }
     const operation = this.tail.catch(() => {}).then(async () => {
-      if (!force && this.revision === this.savedRevision) return false
+      this.pending = null
+      if (!pending.force && this.revision === this.savedRevision) return false
       const revision = this.revision
       const snapshot = this.capture()
       await this.save(snapshot)
       this.savedRevision = revision
       return true
     })
+    pending.promise = operation
+    this.pending = pending
     this.tail = operation
     return operation
   }

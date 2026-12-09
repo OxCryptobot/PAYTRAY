@@ -55,6 +55,75 @@ describe('SnapshotWriter', () => {
     await expect(writer.flush(true)).resolves.toBe(true)
     expect(save).toHaveBeenCalledTimes(1)
   })
+
+  it('coalesces queued flushes while retaining mutations made during the active write', async () => {
+    const firstWrite = deferred()
+    let value = 1
+    const snapshots = []
+    const writer = new SnapshotWriter(() => ({ value }), async (snapshot) => {
+      snapshots.push(snapshot.value)
+      if (snapshots.length === 1) await firstWrite.promise
+    })
+    writer.markDirty()
+    const first = writer.flush()
+    await vi.waitFor(() => expect(snapshots).toEqual([1]))
+    value = 2
+    writer.markDirty()
+    const queued = Array.from({ length: 1000 }, () => writer.flush())
+    expect(queued.every((promise) => promise === queued[0])).toBe(true)
+    value = 3
+    writer.markDirty()
+    firstWrite.resolve()
+    expect(await Promise.all([first, ...queued])).toEqual(Array(1001).fill(true))
+    expect(snapshots).toEqual([1, 3])
+    await expect(writer.flush()).resolves.toBe(false)
+  })
+
+  it('preserves a forced queued request and propagates shared failures without clearing dirty state', async () => {
+    const firstWrite = deferred()
+    const save = vi.fn()
+      .mockImplementationOnce(() => firstWrite.promise)
+      .mockRejectedValueOnce(new Error('coalesced write failed'))
+      .mockResolvedValue()
+    const writer = new SnapshotWriter(() => ({}), save)
+    const first = writer.flush(true)
+    await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(1))
+    const queued = writer.flush()
+    expect(writer.flush(true)).toBe(queued)
+    const failure = expect(queued).rejects.toThrow('coalesced write failed')
+    firstWrite.resolve()
+    await expect(first).resolves.toBe(true)
+    await failure
+    writer.markDirty()
+    await expect(writer.flush()).resolves.toBe(true)
+    expect(save).toHaveBeenCalledTimes(3)
+  })
+
+  it('fails every queued waiter on a failed shared save and retries the unsaved revision', async () => {
+    const firstWrite = deferred()
+    let value = 1
+    const saved = []
+    const save = vi.fn()
+      .mockImplementationOnce(async (snapshot) => { saved.push(snapshot.value); await firstWrite.promise })
+      .mockRejectedValueOnce(new Error('disk failure'))
+      .mockImplementationOnce(async (snapshot) => { saved.push(snapshot.value) })
+    const writer = new SnapshotWriter(() => ({ value }), save)
+    writer.markDirty()
+    const first = writer.flush()
+    await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(1))
+    value = 2
+    writer.markDirty()
+    const waiters = Array.from({ length: 10 }, () => writer.flush())
+    const outcomes = Promise.allSettled(waiters)
+    firstWrite.resolve()
+    await first
+    expect(await outcomes).toEqual(Array.from({ length: 10 }, () => ({
+      status: 'rejected', reason: expect.objectContaining({ message: 'disk failure' })
+    })))
+    await expect(writer.flush()).resolves.toBe(true)
+    expect(saved).toEqual([1, 2])
+    expect(save).toHaveBeenCalledTimes(3)
+  })
 })
 
 describe('snapshot files', () => {

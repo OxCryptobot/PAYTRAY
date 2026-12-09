@@ -30,6 +30,7 @@ function withImplicitHead(ids) {
 
 const OPS_SCOPES = {
   'GET /api/ops/slo': 'ops:*',
+  'GET /api/ops/audit/journal/verify': 'ops:*',
   'POST /api/ops/chains/enable': 'admin:*',
   'GET /api/ops/chains': 'ops:*',
   'POST /api/ops/queue/jobs': 'ops:*',
@@ -230,6 +231,9 @@ describe('route authentication inventory', () => {
         if (method !== 'HEAD') expect(wrongScope.body.error, id).toBe(`Missing required scopes: ${scope}`)
       }
       expect((await request(app).get('/api/ops/chains').set('Authorization', `Bearer ${opsToken}`)).status).toBe(200)
+      const journal = await request(app).get('/api/ops/audit/journal/verify').set('Authorization', `Bearer ${opsToken}`)
+      expect(journal.status).toBe(200)
+      expect(journal.body.verification).toMatchObject({ valid: true, length: 0, hash: '0'.repeat(64) })
       const disabled = await request(app).post('/api/ops/chains/enable').set('Authorization', `Bearer ${adminToken}`).send({})
       expect(disabled.status).toBe(503)
       expect(disabled.body.error).toBe('Chain expansion is disabled pending verified settlement and reliability evidence')

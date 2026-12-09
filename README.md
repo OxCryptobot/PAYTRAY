@@ -168,3 +168,7 @@ The backend currently exposes stable Phase 1 skeleton contracts under `packages/
 	- See `SYSTEM_REPORT.md` for the full system report and gap register.
 
 The old peerstream implementation, deployment cruft, and unrelated application surface have been removed so the team can build forward from a clean baseline.
+### Audit journal and egress templates (prototype)
+
+- `lib/auditJournal.js`: append-only, hash-chained, BigInt integer double-entry journal with idempotency keys, persisted as an optional snapshot section and fully re-verified on load (corruption fails startup). `GET /api/ops/audit/journal/verify` (ops scope) reports chain status. Nothing posts to it yet; it is not verified settlement, and detecting wholesale rollback needs an externally retained anchor.
+- `ops/egress/`: example Kubernetes NetworkPolicy and nftables rules for independent webhook egress control. Templates only; structure-tested, never deployed or network-tested here.

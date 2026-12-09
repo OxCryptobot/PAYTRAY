@@ -2,6 +2,7 @@ import fs from 'fs/promises'
 import path from 'path'
 import crypto from 'crypto'
 import { isValidId } from './streamIds.js'
+import { AuditJournal } from './auditJournal.js'
 
 async function ensureDirectory(filePath) {
   const dir = path.dirname(filePath)
@@ -74,6 +75,14 @@ function validateStateSnapshot(snapshot, { requireV2 = false, validateRecordIds 
       }
       if (keys.has(entry[0])) throw new Error(`Invalid state snapshot: duplicate ${section} key`)
       keys.add(entry[0])
+    }
+  }
+
+  if (Object.hasOwn(snapshot, 'auditJournal')) {
+    try {
+      AuditJournal.restore(snapshot.auditJournal)
+    } catch (error) {
+      throw new Error(`Invalid state snapshot: corrupt auditJournal: ${error.message}`)
     }
   }
 

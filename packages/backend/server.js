@@ -21,6 +21,7 @@ import {
 import { getLogger, requestLogger, errorLogger } from './lib/logger.js'
 import { loadStateSnapshot, saveStateSnapshot, SnapshotWriter, SNAPSHOT_VERSION } from './lib/stateStore.js'
 import { acquireStateLock } from './lib/stateLock.js'
+import { AuditJournal } from './lib/auditJournal.js'
 import { ChallengeStore } from './lib/challengeStore.js'
 import { ArrayIdAllocator, NumericIdAllocator, StreamIdAllocator, selectNumericPage } from './lib/streamIds.js'
 import { SelfLearningRanker, FEATURES } from './lib/learning.js'
@@ -97,6 +98,8 @@ const riskLearner = new SelfLearningRanker(
   { features: RISK_FEATURES, initialBias: -2.2, seedScale: 3 }
 )
 const sessionStore = new SessionStore()
+// Prototype withdrawals use floating values with unknown units: no conversion or posting is inferred.
+let auditJournal = new AuditJournal()
 const selfReview = { lastRunAt: null, runs: 0, ranking: null, risk: null }
 const chainRegistry = new Map([[String(config.payments.settlementChainId), { enabled: true, reason: 'default settlement chain' }]])
 const paymentCreateIdempotency = new Map()
@@ -260,6 +263,7 @@ function markStateDirty() {
 function serializeState() {
   return {
     version: SNAPSHOT_VERSION,
+    auditJournal: auditJournal.toJSON(),
     idHighWater: Object.fromEntries(Object.entries(idAllocators).map(([name, allocator]) => [name, allocator.highWater()])),
     learningTrustPolicy: LEARNING_TRUST_POLICY,
     updatedAt: nowIso(),
@@ -289,6 +293,9 @@ function serializeState() {
 }
 
 function restoreState(snapshot) {
+  auditJournal = snapshot && Object.hasOwn(snapshot, 'auditJournal')
+    ? AuditJournal.restore(snapshot.auditJournal)
+    : new AuditJournal()
   if (!snapshot || typeof snapshot !== 'object') {
     return
   }
@@ -2842,6 +2849,10 @@ app.post('/api/intelligence/risk/payments/score', authenticateToken, requireScop
   } catch (error) {
     next(error)
   }
+})
+
+app.get('/api/ops/audit/journal/verify', authenticateToken, requireScopes('ops:*'), (req, res) => {
+  res.json({ verification: auditJournal.verifyChain() })
 })
 
 app.get('/api/ops/slo', authenticateToken, requireScopes('ops:*'), (req, res) => {

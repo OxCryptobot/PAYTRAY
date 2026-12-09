@@ -66,6 +66,9 @@ export const config = {
     minConfirmations: Number(process.env.CHAIN_MIN_CONFIRMATIONS || '3'),
     requireVerification: process.env.CHAIN_REQUIRE_VERIFICATION === 'true'
   },
+  learning: {
+    reviewIntervalMs: positiveIntegerEnv('LEARNING_REVIEW_INTERVAL_MS', 3600000)
+  },
   publicApi: {
     key: process.env.PUBLIC_API_KEY || null
   },
@@ -117,6 +120,11 @@ export function validateConfig() {
     if (!Number.isSafeInteger(value) || value < 1 || value > max) {
       errors.push(`${name} must be an integer between 1 and ${max}`)
     }
+  }
+
+  if (!Number.isSafeInteger(config.learning.reviewIntervalMs) ||
+      config.learning.reviewIntervalMs < 0 || config.learning.reviewIntervalMs > 2147483647) {
+    errors.push('LEARNING_REVIEW_INTERVAL_MS must be an integer between 0 and 2147483647')
   }
 
   if (!Number.isSafeInteger(config.auth.challengeMaxPending) || config.auth.challengeMaxPending < 1 ||

@@ -3725,7 +3725,7 @@ export async function startServer() {
       throw error
     })
 
-    const reviewInterval = Number(process.env.LEARNING_REVIEW_INTERVAL_MS || 3600000)
+    const reviewInterval = config.learning.reviewIntervalMs
     if (!reviewTimer && reviewInterval > 0) {
       reviewTimer = setInterval(runSelfReview, reviewInterval)
       reviewTimer.unref()

@@ -55,6 +55,15 @@ describe('optional scoped list pagination', () => {
         expect(legacy.status).toBe(200)
         expect(legacy.body.count).toBe(expected)
         expect(legacy.body).not.toHaveProperty('nextCursor')
+        const foreign = await request(app).get(route).set('Authorization', otherAuth)
+        expect(foreign.status).toBe(200)
+        expect(foreign.body[field]).toHaveLength(route.includes('deliveries') ? 2 : 1)
+        const ownerIds = new Set(legacy.body[field].map((item) => item.id))
+        expect(foreign.body[field].every((item) => !ownerIds.has(item.id))).toBe(true)
+        const foreignPage = await request(app).get(route).query({ limit: '100' }).set('Authorization', otherAuth)
+        expect(foreignPage.status).toBe(200)
+        expect(foreignPage.body[field].map((item) => item.id)).toEqual(foreign.body[field].map((item) => item.id))
+        expect(foreignPage.body[field].every((item) => !ownerIds.has(item.id))).toBe(true)
         const collected = []
         let cursor
         do {
@@ -68,7 +77,11 @@ describe('optional scoped list pagination', () => {
         } while (cursor)
         expect(collected.map((item) => item.id)).toEqual(legacy.body[field].map((item) => item.id))
         expect((await request(app).get(route).query({ cursor: collected.at(-1).id }).set('Authorization', ownerAuth)).body[field]).toEqual([])
-        for (const query of ['limit=0', 'limit=1.5', 'limit=101', 'limit=1&limit=2', 'cursor=0', 'cursor=1&cursor=2']) {
+        for (const query of [
+          'limit=', 'limit=0', 'limit=1.5', 'limit=101', 'limit=9007199254740992',
+          'limit=1&limit=2', 'limit%5Bvalue%5D=1', 'cursor=0', 'cursor=01',
+          'cursor=9007199254740992', 'cursor=1&cursor=2', 'cursor%5Bvalue%5D=1'
+        ]) {
           expect((await request(app).get(`${route}?${query}`).set('Authorization', ownerAuth)).status).toBe(400)
         }
       }

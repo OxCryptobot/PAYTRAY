@@ -42,6 +42,7 @@ describe('operational configuration', () => {
   it.each([
     ['STATE_FLUSH_INTERVAL_MS', '5oops', 'STATE_FLUSH_INTERVAL_MS must be an integer'],
     ['WEBHOOK_TIMEOUT_MS', '5oops', 'WEBHOOK_TIMEOUT_MS must be an integer'],
+    ['LEARNING_REVIEW_INTERVAL_MS', '2147483648', 'LEARNING_REVIEW_INTERVAL_MS must be an integer'],
     ['CHAIN_REQUIRE_VERIFICATION', 'tru', 'CHAIN_REQUIRE_VERIFICATION must be true or false']
   ])('refuses startup for malformed %s', async (name, value, message) => {
     const child = spawn(process.execPath, ['server.js'], {
@@ -59,6 +60,23 @@ describe('operational configuration', () => {
     expect(code).not.toBe(0)
     expect(output).toContain(message)
   }, 15000)
+
+  it('validates the review timer while allowing zero to disable it', async () => {
+    for (const [value, expected] of [[undefined, 3600000], ['0', 0], ['1', 1], ['2147483647', 2147483647]]) {
+      vi.stubEnv('LEARNING_REVIEW_INTERVAL_MS', value ?? '')
+      if (value === undefined) delete process.env.LEARNING_REVIEW_INTERVAL_MS
+      vi.resetModules()
+      const { config, validateConfig } = await import('../lib/config.js')
+      expect(config.learning.reviewIntervalMs).toBe(expected)
+      expect(validateConfig()).toBe(true)
+    }
+    for (const value of ['', '-1', '1.5', '1e2', '2abc', ' 1', 'Infinity', '2147483648', '9007199254740992']) {
+      vi.stubEnv('LEARNING_REVIEW_INTERVAL_MS', value)
+      vi.resetModules()
+      const { validateConfig } = await import('../lib/config.js')
+      expect(() => validateConfig(), value).toThrow('LEARNING_REVIEW_INTERVAL_MS must be an integer between 0 and 2147483647')
+    }
+  })
 
   it('accepts only explicit true or false for chain verification when configured', async () => {
     for (const value of ['true', 'false']) {

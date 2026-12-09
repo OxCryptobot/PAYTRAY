@@ -44,6 +44,12 @@ const OPS_SCOPES = {
   'POST /api/ops/ledger/reconcile': 'admin:*'
 }
 
+const EXTENSION_SCOPES = {
+  'GET /api/extensions/hooks': 'extensions:*',
+  'POST /api/extensions/hooks': 'extensions:*',
+  'DELETE /api/extensions/hooks/:hookId': 'extensions:*'
+}
+
 // Express does not retain the original router mount path. Accept only simple literal
 // mounts, and fail closed for patterns or sub-apps rather than silently skipping routes.
 function mountPath(layer) {
@@ -182,6 +188,18 @@ describe('route authentication inventory', () => {
       }
       expect(invokeGuard(guard, [scope]), id).toBeNull()
       expect(invokeGuard(guard, ['*']), id).toBeNull()
+    }
+  })
+
+  it('requires bearer authentication and extension scope for all hook routes', () => {
+    const routes = inventory(app._router.stack).filter(({ id }) => /^\S+ \/api\/extensions(?:\/|$)/.test(id))
+    expect(routes.map(({ id }) => id).sort()).toEqual(withImplicitHead(Object.keys(EXTENSION_SCOPES)))
+    for (const { id, handlers } of routes) {
+      expect(handlers[0]?.name, id).toBe('authenticateToken')
+      const guard = handlers[1].handle
+      expect(invokeGuard(guard, [])?.statusCode, id).toBe(403)
+      expect(invokeGuard(guard, ['ops:*'])?.statusCode, id).toBe(403)
+      expect(invokeGuard(guard, ['extensions:*']), id).toBeNull()
     }
   })
 

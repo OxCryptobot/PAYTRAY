@@ -862,6 +862,154 @@ describe('server shutdown persistence', () => {
     }
   }, 15000)
 
+  it('rejects restored over-limit fan-out before every producer mutation and ID allocation', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'paytray-webhook-fanout-'))
+    let server
+    try {
+      const statePath = path.join(dir, 'state.json')
+      const owner = Wallet.createRandom()
+      const wallet = owner.address.toLowerCase()
+      const events = ['match.handoff.created', 'reputation.event.created', 'payment.stream.reflected', 'contract.closed', 'contract.disputed']
+      const hooks = events.flatMap((event, index) => [0, 1].map((offset) => {
+        const id = String(index * 2 + offset + 1)
+        return [id, { id, ownerWallet: wallet, event, callbackUrl: 'https://example.com/hook' }]
+      }))
+      const originalDelivery = { id: '7', hookId: '1', event: 'old', payload: {}, status: 'pending', attempts: 0 }
+      await fs.writeFile(statePath, JSON.stringify({
+        version: 1, extensionHooks: hooks, webhookDeliveries: [['7', originalDelivery]],
+        matchSessions: [['1', { id: '1', requesterWallet: wallet, selectedWallet: wallet, filters: {} }]],
+        paymentStreams: [['1', { id: '1', senderWallet: wallet, recipientWallet: wallet,
+          confirmationState: 'included', includedAt: '2026-01-01T00:00:00.000Z', status: 'active' }]],
+        engagementContracts: ['1', '2'].map((id) => [id, { id, clientWallet: wallet, expertWallet: wallet, status: 'active' }])
+      }))
+      server = await startBackend(statePath, { WEBHOOK_MAX_FANOUT_PER_EVENT: '1' })
+      const post = (route, body, token) => fetch(`${server.url}${route}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify(body)
+      })
+      const { challenge } = await (await post('/api/auth/challenge', { wallet })).json()
+      const login = await post('/api/auth/login', {
+        wallet, signature: await owner.signMessage(challenge.message),
+        challengeId: challenge.id, message: challenge.message
+      })
+      expect(login.status).toBe(200)
+      const token = (await login.json()).tokens.accessToken
+      const baseline = JSON.parse(await fs.readFile(statePath, 'utf8'))
+      const transitions = [
+        ['/api/matches/1/handoff', {}],
+        ['/api/reputation/events', { wallet, outcome: 'completed' }],
+        ['/api/payments/streams/1/confirm', { state: 'reflected' }],
+        ['/api/contracts/1/close', { outcome: 'completed' }],
+        ['/api/contracts/2/dispute', { reason: 'test' }]
+      ]
+      for (const [route, body] of transitions) {
+        const response = await post(route, body, token)
+        expect(response.status, route).toBe(503)
+        expect((await response.json()).error).toMatch(/Webhook fan-out limit exceeded/)
+      }
+      expect((await post('/api/ops/state/persist', {}, token)).status).toBe(200)
+      const rejected = JSON.parse(await fs.readFile(statePath, 'utf8'))
+      for (const section of ['extensionHooks', 'conversationThreads', 'reputationEvents', 'paymentStreams', 'engagementContracts', 'webhookDeliveries', 'idHighWater']) {
+        expect(rejected[section], section).toEqual(baseline[section])
+      }
+      server.child.kill('SIGTERM')
+      expect(await server.exited).toEqual({ code: 0, signal: null })
+      server = await startBackend(statePath, { WEBHOOK_MAX_FANOUT_PER_EVENT: '2' })
+      for (const [route, body] of transitions) {
+        expect((await post(route, body, token)).status, route).toBe(200)
+      }
+      const saved = JSON.parse(await fs.readFile(statePath, 'utf8'))
+      expect(saved.extensionHooks).toEqual(hooks)
+      expect(saved.webhookDeliveries.map(([id]) => id)).toEqual(['7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17'])
+      expect(saved.webhookDeliveries.slice(1).map(([, delivery]) => delivery.event)).toEqual(events.flatMap((event) => [event, event]))
+      expect(saved.conversationThreads[0][0]).toBe('1')
+      expect(saved.reputationEvents.map((event) => event.id)).toEqual(['1', '2'])
+    } finally {
+      if (server && server.child.exitCode === null && server.child.signalCode === null) {
+        server.child.kill('SIGTERM')
+        await server.exited
+      }
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  }, 15000)
+
+  it('recovers legacy fan-out by durable owner-scoped hook deletion without orphaning deliveries', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'paytray-hook-delete-'))
+    let server
+    try {
+      const statePath = path.join(dir, 'state.json')
+      const owner = Wallet.createRandom()
+      const stranger = Wallet.createRandom()
+      const wallet = owner.address.toLowerCase()
+      const event = 'reputation.event.created'
+      const hooks = ['1', '2'].map((id) => [id, {
+        id, ownerWallet: wallet, event, callbackUrl: 'https://example.com/hook'
+      }])
+      const delivery = { id: '7', hookId: '1', event, callbackUrl: 'https://example.com/hook',
+        payload: {}, status: 'pending', attempts: 0 }
+      await fs.writeFile(statePath, JSON.stringify({
+        version: 1, extensionHooks: hooks, webhookDeliveries: [['7', delivery]]
+      }))
+      server = await startBackend(statePath, { WEBHOOK_MAX_FANOUT_PER_EVENT: '1' })
+      const request = (method, route, token, body) => fetch(`${server.url}${route}`, {
+        method,
+        headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+        ...(body ? { body: JSON.stringify(body) } : {})
+      })
+      const login = async (person, scopes) => {
+        const { challenge } = await (await request('POST', '/api/auth/challenge', null, { wallet: person.address })).json()
+        const response = await request('POST', '/api/auth/login', null, {
+          wallet: person.address, signature: await person.signMessage(challenge.message),
+          challengeId: challenge.id, message: challenge.message, ...(scopes ? { scopes } : {})
+        })
+        expect(response.status).toBe(200)
+        return (await response.json()).tokens.accessToken
+      }
+      const token = await login(owner)
+      const strangerToken = await login(stranger)
+      const limitedToken = await login(owner, ['profile:*'])
+      const hookRoute = '/api/extensions/hooks/1'
+      const registration = () => request('POST', '/api/extensions/hooks', token, { event, callbackUrl: 'https://example.com/hook' })
+      expect((await registration()).status).toBe(503)
+      expect((await request('DELETE', hookRoute)).status).toBe(401)
+      expect((await request('DELETE', hookRoute, limitedToken)).status).toBe(403)
+      expect((await request('DELETE', hookRoute, strangerToken)).status).toBe(404)
+      expect((await request('DELETE', '/api/extensions/hooks/999', token)).status).toBe(404)
+      expect((await request('DELETE', hookRoute, token)).status).toBe(200)
+      expect((await request('DELETE', hookRoute, token)).status).toBe(200)
+      expect((await registration()).status).toBe(503)
+      expect((await (await request('GET', '/api/extensions/hooks', token)).json()).hooks.map((hook) => hook.id)).toEqual(['2'])
+      const list = await (await request('GET', '/api/ops/webhooks/deliveries', token)).json()
+      expect(list.deliveries).toEqual([delivery])
+      const preview = await (await request('POST', '/api/ops/webhooks/process', token, { dryRun: true })).json()
+      expect(preview.results.map((item) => item.id)).toEqual(['7'])
+      server.child.kill('SIGKILL')
+      expect((await server.exited).signal).toBe('SIGKILL')
+      server = await startBackend(statePath, { WEBHOOK_MAX_FANOUT_PER_EVENT: '1' })
+      expect((await request('DELETE', hookRoute, token)).status).toBe(200)
+      expect((await (await request('GET', '/api/ops/webhooks/deliveries', token)).json()).deliveries).toEqual([delivery])
+      expect((await request('POST', '/api/reputation/events', token, { wallet, outcome: 'completed' })).status).toBe(200)
+      let saved = JSON.parse(await fs.readFile(statePath, 'utf8'))
+      expect(saved.webhookDeliveries.map(([id, item]) => [id, item.hookId])).toEqual([['7', '1'], ['8', '2']])
+      expect((await request('DELETE', '/api/extensions/hooks/2', token)).status).toBe(200)
+      const results = await Promise.all([registration(), registration()])
+      expect(results.map((response) => response.status).sort()).toEqual([200, 503])
+      const registered = await results.find((response) => response.status === 200).json()
+      expect(registered.hook.id).toBe('3')
+      expect((await request('POST', '/api/reputation/events', token, { wallet, outcome: 'completed' })).status).toBe(200)
+      saved = JSON.parse(await fs.readFile(statePath, 'utf8'))
+      expect(saved.webhookDeliveries.map(([id, item]) => [id, item.hookId])).toEqual([['7', '1'], ['8', '2'], ['9', '3']])
+      expect(saved.extensionHooks.slice(0, 2).every(([, hook]) => Boolean(hook.deletedAt))).toBe(true)
+    } finally {
+      if (server && server.child.exitCode === null && server.child.signalCode === null) {
+        server.child.kill('SIGTERM')
+        await server.exited
+      }
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  }, 15000)
+
   it('rejects all webhook-producing transitions before mutation when batch IDs are exhausted', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'paytray-webhook-exhaust-'))
     let server

@@ -1,0 +1,204 @@
+rule_files:
+  - prometheus-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # Empty inputs do not indicate scrape health.
+  - name: all series absent
+    interval: 1m
+    alert_rule_test:
+      - { eval_time: 40m, alertname: PayTrayHighErrorRate, exp_alerts: [] }
+      - { eval_time: 40m, alertname: PayTrayHighLatencyP95, exp_alerts: [] }
+      - { eval_time: 40m, alertname: PayTrayWebhookProducerStuck, exp_alerts: [] }
+      - { eval_time: 40m, alertname: PayTrayUnknownStatuses, exp_alerts: [] }
+      - { eval_time: 40m, alertname: PayTrayRetryableBacklog, exp_alerts: [] }
+
+  - name: zero request traffic
+    interval: 1m
+    input_series:
+      - series: paytray_http_requests_total
+        values: '0+0x20'
+      - series: paytray_http_errors_total
+        values: '0+1x20'
+    alert_rule_test:
+      - { eval_time: 15m, alertname: PayTrayHighErrorRate, exp_alerts: [] }
+
+  - name: missing errors counter
+    interval: 1m
+    input_series:
+      - series: paytray_http_requests_total
+        values: '0+20x20'
+    alert_rule_test:
+      - { eval_time: 15m, alertname: PayTrayHighErrorRate, exp_alerts: [] }
+
+  - name: missing requests counter
+    interval: 1m
+    input_series:
+      - series: paytray_http_errors_total
+        values: '0+2x20'
+    alert_rule_test:
+      - { eval_time: 15m, alertname: PayTrayHighErrorRate, exp_alerts: [] }
+
+  - name: error rate exactly five percent
+    interval: 1m
+    input_series:
+      - series: paytray_http_requests_total
+        values: '0+20x20'
+      - series: paytray_http_errors_total
+        values: '0+1x20'
+    alert_rule_test:
+      - { eval_time: 15m, alertname: PayTrayHighErrorRate, exp_alerts: [] }
+
+  - name: high error rate survives counter resets
+    interval: 1m
+    input_series:
+      - series: paytray_http_requests_total
+        values: '0 100 200 300 400 500 600 700 800 0 100 200 300 400 500 600'
+      - series: paytray_http_errors_total
+        values: '0 10 20 30 40 50 60 70 80 0 10 20 30 40 50 60'
+    promql_expr_test:
+      - expr: sum(increase(paytray_http_errors_total[5m])) / sum(increase(paytray_http_requests_total[5m]))
+        eval_time: 10m
+        exp_samples:
+          - { labels: '{}', value: 0.1 }
+    alert_rule_test:
+      - { eval_time: 10m, alertname: PayTrayHighErrorRate, exp_alerts: [] }
+      - eval_time: 11m
+        alertname: PayTrayHighErrorRate
+        exp_alerts:
+          - exp_labels: { severity: page }
+            exp_annotations: { summary: "More than 5% of requests returned 5xx for 10 minutes" }
+      - eval_time: 15m
+        alertname: PayTrayHighErrorRate
+        exp_alerts:
+          - exp_labels: { severity: page }
+            exp_annotations: { summary: "More than 5% of requests returned 5xx for 10 minutes" }
+
+  - name: latency threshold and hold duration
+    interval: 1m
+    input_series:
+      - series: 'paytray_http_latency_p95_ms{instance="a"}'
+        values: '1500+0x15'
+      - series: 'paytray_http_latency_p95_ms{instance="b"}'
+        values: '1501+0x15'
+    alert_rule_test:
+      - { eval_time: 9m, alertname: PayTrayHighLatencyP95, exp_alerts: [] }
+      - eval_time: 10m
+        alertname: PayTrayHighLatencyP95
+        exp_alerts:
+          - exp_labels: { instance: b, severity: warn }
+            exp_annotations: { summary: "p95 latency above 1.5s" }
+
+  - name: latency recovery resets the hold duration
+    interval: 1m
+    input_series:
+      - series: paytray_http_latency_p95_ms
+        values: '1501+0x9 1500 1501+0x10'
+    alert_rule_test:
+      - { eval_time: 10m, alertname: PayTrayHighLatencyP95, exp_alerts: [] }
+      - { eval_time: 20m, alertname: PayTrayHighLatencyP95, exp_alerts: [] }
+      - eval_time: 21m
+        alertname: PayTrayHighLatencyP95
+        exp_alerts:
+          - exp_labels: { severity: warn }
+            exp_annotations: { summary: "p95 latency above 1.5s" }
+
+  - name: pending producer threshold and hold duration
+    interval: 1m
+    input_series:
+      - series: 'paytray_webhook_producer_pending{instance="a"}'
+        values: '0+0x10'
+      - series: 'paytray_webhook_producer_pending{instance="b"}'
+        values: '1+0x10'
+    alert_rule_test:
+      - { eval_time: 4m, alertname: PayTrayWebhookProducerStuck, exp_alerts: [] }
+      - eval_time: 5m
+        alertname: PayTrayWebhookProducerStuck
+        exp_alerts:
+          - exp_labels: { severity: page }
+            exp_annotations: { summary: "Webhook deliveries staged but not made pending; a producer write may be stuck or failing" }
+
+  - name: unknown webhook statuses with queue series absent
+    interval: 1m
+    input_series:
+      - series: paytray_webhook_unknown_status
+        values: '1+0x10'
+    alert_rule_test:
+      - { eval_time: 4m, alertname: PayTrayUnknownStatuses, exp_alerts: [] }
+      - eval_time: 5m
+        alertname: PayTrayUnknownStatuses
+        exp_alerts:
+          - exp_labels: { severity: page }
+            exp_annotations: { summary: "Queue or webhook records have unrecognized statuses; inspect the snapshot" }
+
+  - name: unknown queue statuses with webhook series absent
+    interval: 1m
+    input_series:
+      - series: paytray_queue_unknown_status
+        values: '1+0x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: PayTrayUnknownStatuses
+        exp_alerts:
+          - exp_labels: { severity: page }
+            exp_annotations: { summary: "Queue or webhook records have unrecognized statuses; inspect the snapshot" }
+
+  - name: unknown statuses at zero
+    interval: 1m
+    input_series:
+      - series: paytray_queue_unknown_status
+        values: '0+0x10'
+      - series: paytray_webhook_unknown_status
+        values: '0+0x10'
+    alert_rule_test:
+      - { eval_time: 10m, alertname: PayTrayUnknownStatuses, exp_alerts: [] }
+
+  - name: retryable backlog exactly at threshold
+    interval: 1m
+    input_series:
+      - series: paytray_retryable_queue_jobs
+        values: '40+0x35'
+      - series: paytray_retryable_webhook_deliveries
+        values: '60+0x35'
+    alert_rule_test:
+      - { eval_time: 35m, alertname: PayTrayRetryableBacklog, exp_alerts: [] }
+
+  - name: retryable queue backlog with webhook series absent
+    interval: 1m
+    input_series:
+      - series: paytray_retryable_queue_jobs
+        values: '101+0x35'
+    alert_rule_test:
+      - { eval_time: 29m, alertname: PayTrayRetryableBacklog, exp_alerts: [] }
+      - eval_time: 30m
+        alertname: PayTrayRetryableBacklog
+        exp_alerts:
+          - exp_labels: { severity: warn }
+            exp_annotations: { summary: "Large retryable backlog awaiting operator action" }
+
+  - name: retryable backlog sums both sources
+    interval: 1m
+    input_series:
+      - series: paytray_retryable_queue_jobs
+        values: '60+0x30'
+      - series: paytray_retryable_webhook_deliveries
+        values: '41+0x30'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: PayTrayRetryableBacklog
+        exp_alerts:
+          - exp_labels: { severity: warn }
+            exp_annotations: { summary: "Large retryable backlog awaiting operator action" }
+
+  - name: retryable webhook backlog with queue series absent
+    interval: 1m
+    input_series:
+      - series: paytray_retryable_webhook_deliveries
+        values: '101+0x35'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: PayTrayRetryableBacklog
+        exp_alerts:
+          - exp_labels: { severity: warn }
+            exp_annotations: { summary: "Large retryable backlog awaiting operator action" }

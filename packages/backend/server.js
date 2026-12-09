@@ -364,7 +364,14 @@ async function flushStateSnapshot(force = false) {
 }
 
 function prepareWebhookDeliveries(eventName) {
-  const hooks = Array.from(extensionHooks.values()).filter((hook) => hook.event === eventName)
+  const hooks = []
+  for (const hook of extensionHooks.values()) {
+    if (hook.deletedAt || hook.event !== eventName) continue
+    if (hooks.length === config.webhooks.maxFanoutPerEvent) {
+      throw new AppError(`Webhook fan-out limit exceeded for ${eventName}`, 503)
+    }
+    hooks.push(hook)
+  }
   const ids = webhookDeliveryIds.reserve(hooks.length)
 
   return (payload) => {
@@ -1758,7 +1765,6 @@ app.post('/api/matches/:sessionId/handoff', authenticateToken, async (req, res, 
       throw new ValidationError('Select an expert before handoff')
     }
 
-    const threadId = threadIds.next()
     const context = {
       objective: req.body.objective || 'intro consultation',
       budget: Number(req.body.budget || 0),
@@ -1766,6 +1772,8 @@ app.post('/api/matches/:sessionId/handoff', authenticateToken, async (req, res, 
       chainPreference: Number(req.body.chainPreference || session.filters.chainPreference || config.payments.settlementChainId)
     }
 
+    const enqueueWebhooks = prepareWebhookDeliveries('match.handoff.created')
+    const threadId = threadIds.next()
     const thread = {
       id: threadId,
       sessionId: session.id,
@@ -1776,7 +1784,6 @@ app.post('/api/matches/:sessionId/handoff', authenticateToken, async (req, res, 
       createdAt: nowIso()
     }
 
-    const enqueueWebhooks = prepareWebhookDeliveries('match.handoff.created')
     conversationThreads.set(threadId, thread)
     markStateDirty()
 
@@ -1864,6 +1871,7 @@ app.post('/api/reputation/events', authenticateToken, async (req, res, next) => 
       throw new ValidationError('Outcome must be completed, cancelled, or no_show')
     }
 
+    const enqueueWebhooks = prepareWebhookDeliveries('reputation.event.created')
     const event = {
       id: reputationEventIds.next(),
       wallet,
@@ -1880,7 +1888,6 @@ app.post('/api/reputation/events', authenticateToken, async (req, res, next) => 
     const trust = assessEventTrust(event, req.walletAddress)
     event.trusted = trust.trusted
     event.trustReason = trust.reason
-    const enqueueWebhooks = prepareWebhookDeliveries('reputation.event.created')
     const learning = learnFromOutcome(event, reputationEvents.length)
     reputationEvents.push(event)
     recomputeRankingEvaluation()
@@ -2522,8 +2529,8 @@ app.post('/api/contracts/:id/close', authenticateToken, async (req, res, next) =
 
     const paidMinutes = Number(req.body.paidMinutes || 0)
 
-    const reputationEventId = reputationEventIds.next()
     const enqueueWebhooks = prepareWebhookDeliveries('contract.closed')
+    const reputationEventId = reputationEventIds.next()
     contract.status = 'closed'
     contract.outcome = outcome
     contract.closedAt = nowIso()
@@ -3129,6 +3136,13 @@ app.post('/api/extensions/hooks', authenticateToken, requireScopes('extensions:*
       throw new ValidationError('callbackUrl is required')
     }
 
+    let matching = 0
+    for (const hook of extensionHooks.values()) {
+      if (!hook.deletedAt && hook.event === event && ++matching >= config.webhooks.maxFanoutPerEvent) {
+        throw new AppError(`Webhook fan-out limit reached for ${event}`, 503)
+      }
+    }
+
     const id = extensionHookIds.next()
     const hook = {
       id,
@@ -3236,8 +3250,23 @@ app.post('/api/ops/state/persist', authenticateToken, requireScopes('ops:*'), as
 })
 
 app.get('/api/extensions/hooks', authenticateToken, requireScopes('extensions:*'), (req, res) => {
-  const hooks = Array.from(extensionHooks.values()).filter((hook) => hook.ownerWallet === req.walletAddress)
+  const hooks = Array.from(extensionHooks.values()).filter((hook) => !hook.deletedAt && hook.ownerWallet === req.walletAddress)
   res.json({ success: true, count: hooks.length, hooks })
+})
+
+app.delete('/api/extensions/hooks/:hookId', authenticateToken, requireScopes('extensions:*'), async (req, res, next) => {
+  try {
+    const hook = extensionHooks.get(req.params.hookId)
+    if (!hook || hook.ownerWallet !== req.walletAddress) throw new NotFoundError('Webhook hook')
+    if (!hook.deletedAt) {
+      hook.deletedAt = nowIso()
+      markStateDirty()
+    }
+    await flushStateSnapshot()
+    res.json({ success: true })
+  } catch (error) {
+    next(error)
+  }
 })
 
 // ── Ledger ──────────────────────────────────────────────────────────────────

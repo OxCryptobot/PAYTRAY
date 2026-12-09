@@ -1366,6 +1366,88 @@ describe('PayTray backend skeleton', () => {
     expect(typeof sloResponse.body.slo.operations.retryableWebhookDeliveries).toBe('number')
   })
 
+  it('retries an ambiguously saved hook deletion', async () => {
+    const owner = Wallet.createRandom()
+    const token = await loginWallet(owner)
+    const previousPath = config.state.filePath
+    config.state.filePath = `./.webhook-delete-save-${owner.address}.json`
+    try {
+      for (const replaceFirst of [false, true]) {
+        const event = `delete-save-${replaceFirst}-${owner.address}`
+        const hookResponse = await request(app).post('/api/extensions/hooks').set('Authorization', `Bearer ${token}`)
+          .send({ event, callbackUrl: 'https://example.com/hook' })
+        expect(hookResponse.status).toBe(200)
+        const id = hookResponse.body.hook.id
+        const rename = fs.rename.bind(fs)
+        const spy = vi.spyOn(fs, 'rename').mockImplementationOnce(async (...args) => {
+          if (replaceFirst) await rename(...args)
+          throw new Error('simulated delete save failure')
+        })
+        try {
+          expect((await request(app).delete(`/api/extensions/hooks/${id}`).set('Authorization', `Bearer ${token}`)).status).toBe(500)
+        } finally {
+          spy.mockRestore()
+        }
+        const afterFailure = JSON.parse(await fs.readFile(config.state.filePath, 'utf8'))
+        expect(Boolean(afterFailure.extensionHooks.find(([key]) => key === id)[1].deletedAt)).toBe(replaceFirst)
+        expect((await request(app).get('/api/extensions/hooks').set('Authorization', `Bearer ${token}`)).body.hooks.some((hook) => hook.id === id)).toBe(false)
+        expect((await request(app).delete(`/api/extensions/hooks/${id}`).set('Authorization', `Bearer ${token}`)).status).toBe(200)
+        const saved = JSON.parse(await fs.readFile(config.state.filePath, 'utf8'))
+        expect(saved.extensionHooks.find(([key]) => key === id)[1].deletedAt).toBeTruthy()
+      }
+    } finally {
+      await fs.rm(config.state.filePath, { force: true })
+      config.state.filePath = previousPath
+    }
+  })
+
+  it('retains owner access to a delivery already in flight when its hook is deleted', async () => {
+    const owner = Wallet.createRandom()
+    const token = await loginWallet(owner)
+    const previousPath = config.state.filePath
+    const previousOrigins = config.webhooks.allowedOrigins
+    config.state.filePath = `./.webhook-delete-flight-${owner.address}.json`
+    config.webhooks.allowedOrigins = ['https://example.com']
+    let release
+    let started
+    const gate = new Promise((resolve) => { release = resolve })
+    const began = new Promise((resolve) => { started = resolve })
+    let processing
+    const fetchMock = vi.spyOn(undici, 'fetch').mockImplementation(async () => {
+      started()
+      await gate
+      return { ok: true }
+    })
+    try {
+      const hook = await request(app).post('/api/extensions/hooks').set('Authorization', `Bearer ${token}`)
+        .send({ event: 'reputation.event.created', callbackUrl: 'https://example.com/hook' })
+      expect(hook.status).toBe(200)
+      const create = () => request(app).post('/api/reputation/events').set('Authorization', `Bearer ${token}`)
+        .send({ wallet: owner.address, outcome: 'completed' })
+      expect((await create()).status).toBe(200)
+      processing = request(app).post('/api/ops/webhooks/process').set('Authorization', `Bearer ${token}`)
+        .send({ dryRun: false }).then((response) => response)
+      await began
+      expect((await request(app).delete(`/api/extensions/hooks/${hook.body.hook.id}`).set('Authorization', `Bearer ${token}`)).status).toBe(200)
+      let list = await request(app).get('/api/ops/webhooks/deliveries').set('Authorization', `Bearer ${token}`)
+      const original = list.body.deliveries.find((delivery) => delivery.hookId === hook.body.hook.id)
+      expect(original.status).toBe('processing')
+      release()
+      expect((await processing).status).toBe(200)
+      expect((await create()).status).toBe(200)
+      list = await request(app).get('/api/ops/webhooks/deliveries').set('Authorization', `Bearer ${token}`)
+      expect(list.body.deliveries.filter((delivery) => delivery.hookId === hook.body.hook.id)).toHaveLength(1)
+      expect(list.body.deliveries.find((delivery) => delivery.id === original.id).status).toBe('delivered')
+    } finally {
+      release()
+      if (processing) await processing
+      fetchMock.mockRestore()
+      await fs.rm(config.state.filePath, { force: true })
+      config.state.filePath = previousPath
+      config.webhooks.allowedOrigins = previousOrigins
+    }
+  })
+
   it('queues and processes webhook deliveries in dry-run mode', async () => {
     const owner = new Wallet('0x4f6918b69000f92df9f2b7a5d9163b91d8c1d74a0cd20dd6bf22ef90c6b2cc5f')
     const actor = new Wallet('0x909ffb91c379f5f9a22b366ec66785c00f4f56cc64df2f09cb5d9321cdb30daa')

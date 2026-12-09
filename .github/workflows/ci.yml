@@ -6,6 +6,22 @@ on:
   pull_request:
 
 jobs:
+  prometheus-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install promtool 3.5.0
+        run: |
+          mkdir -p .promtool-ci
+          curl -fsSL --retry 3 -o .promtool-ci/prometheus.tar.gz \
+            https://github.com/prometheus/prometheus/releases/download/v3.5.0/prometheus-3.5.0.linux-amd64.tar.gz
+          echo 'e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a  .promtool-ci/prometheus.tar.gz' | sha256sum -c -
+          tar -xzf .promtool-ci/prometheus.tar.gz -C .promtool-ci prometheus-3.5.0.linux-amd64/promtool
+      - name: Check and test alert rules
+        run: |
+          .promtool-ci/prometheus-3.5.0.linux-amd64/promtool check rules ops/prometheus-alerts.yml
+          .promtool-ci/prometheus-3.5.0.linux-amd64/promtool test rules ops/prometheus-alerts.test.yml
+
   backend:
     runs-on: ubuntu-latest
     strategy:

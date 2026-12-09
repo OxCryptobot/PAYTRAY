@@ -1,5 +1,6 @@
 import { parseWebhookOrigin } from './webhookPolicy.js'
 import { createWebhookNetworkPolicy } from './webhookNetwork.js'
+import { MAX_ID_RESERVATION } from './streamIds.js'
 
 export const config = {
   env: process.env.NODE_ENV || 'development',
@@ -74,6 +75,9 @@ export const config = {
   webhooks: {
     timeoutMs: Number.parseInt(process.env.WEBHOOK_TIMEOUT_MS || '2500', 10),
     maxAttempts: Number.parseInt(process.env.WEBHOOK_MAX_ATTEMPTS || '3', 10),
+    maxFanoutPerEvent: /^\d+$/.test(process.env.WEBHOOK_MAX_FANOUT_PER_EVENT ?? '100')
+      ? Number(process.env.WEBHOOK_MAX_FANOUT_PER_EVENT ?? '100')
+      : NaN,
     signingSecret: process.env.WEBHOOK_SIGNING_SECRET || null,
     allowedOrigins: (process.env.WEBHOOK_ALLOWED_ORIGINS || '').split(',').map((item) => item.trim()).filter(Boolean),
     allowedIPv4Cidrs: process.env.WEBHOOK_ALLOWED_IPV4_CIDRS ?? null
@@ -94,6 +98,11 @@ export function validateConfig() {
   if (!Number.isSafeInteger(config.auth.challengeMaxPending) || config.auth.challengeMaxPending < 1 ||
       config.auth.challengeMaxPending > 10000) {
     errors.push('AUTH_CHALLENGE_MAX_PENDING must be an integer between 1 and 10000')
+  }
+
+  if (!Number.isSafeInteger(config.webhooks.maxFanoutPerEvent) || config.webhooks.maxFanoutPerEvent < 1 ||
+      config.webhooks.maxFanoutPerEvent > MAX_ID_RESERVATION) {
+    errors.push(`WEBHOOK_MAX_FANOUT_PER_EVENT must be an integer between 1 and ${MAX_ID_RESERVATION}`)
   }
 
   if (process.env.STATE_REQUIRE_EXISTING !== undefined &&

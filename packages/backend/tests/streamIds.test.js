@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ArrayIdAllocator, NumericIdAllocator, StreamIdAllocator, selectNumericPage, sortedNumericRecords } from '../lib/streamIds.js'
+import { ArrayIdAllocator, MAX_ID_RESERVATION, NumericIdAllocator, StreamIdAllocator, selectNumericPage, sortedNumericRecords } from '../lib/streamIds.js'
 
 describe('stream ID allocation', () => {
   it('uses the maximum existing ID and advances without reusing IDs in this process', () => {
@@ -137,5 +137,25 @@ describe('stream ID allocation', () => {
     expect(allocator.reserve(2)).toEqual([String(Number.MAX_SAFE_INTEGER - 1), String(Number.MAX_SAFE_INTEGER)])
     expect(() => allocator.next()).toThrow('ID space exhausted')
     expect(() => allocator.reserve(-1)).toThrow(RangeError)
+  })
+
+  it('rejects oversized reservations before initializing or advancing the high-water mark', () => {
+    let reservations = 0
+    const allocator = new NumericIdAllocator(new Map([['9', {}]]), 'job', () => { reservations += 1 })
+    expect(() => allocator.reserve(MAX_ID_RESERVATION + 1)).toThrow('batch exceeds 10000')
+    try {
+      allocator.reserve(MAX_ID_RESERVATION + 1)
+    } catch (error) {
+      expect(error.statusCode).toBe(503)
+    }
+    expect(() => allocator.reserve(Number.MAX_SAFE_INTEGER)).toThrow('batch exceeds 10000')
+    expect(allocator.highWater()).toBe(0)
+    expect(reservations).toBe(0)
+    expect(allocator.next()).toBe('10')
+    expect(reservations).toBe(1)
+    const batch = allocator.reserve(MAX_ID_RESERVATION)
+    expect(batch).toHaveLength(MAX_ID_RESERVATION)
+    expect(batch[0]).toBe('11')
+    expect(batch[batch.length - 1]).toBe('10010')
   })
 })

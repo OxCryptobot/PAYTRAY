@@ -1,5 +1,7 @@
 import { AppError } from './errors.js'
 
+export const MAX_ID_RESERVATION = 10000
+
 export function isValidId(id) {
   return typeof id === 'string' && /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id))
 }
@@ -100,6 +102,9 @@ export class NumericIdAllocator {
   reserve(count) {
     if (!Number.isSafeInteger(count) || count < 0) {
       throw new RangeError('ID reservation count must be a non-negative safe integer')
+    }
+    if (count > MAX_ID_RESERVATION) {
+      throw new AppError(`Cannot allocate ${this.resource} IDs: batch exceeds ${MAX_ID_RESERVATION}`, 503)
     }
     if (count === 0) return []
     this.initialize()

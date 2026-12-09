@@ -2,7 +2,7 @@
 # Gauges are per-process instantaneous values; counters reset on restart.
 # Configure scrape-availability alerts separately: missing samples can hide failures.
 # Aggregations below combine all selected instances, potentially including separate deployments.
-# paytray_http_requests_total and paytray_http_errors_total are process counters.
+# paytray_http_requests_total, paytray_http_errors_total and paytray_snapshot_write_failures_total are process counters.
 # The remaining exported paytray_* values used below are instantaneous gauges.
 groups:
   - name: paytray-backend
@@ -22,6 +22,20 @@ groups:
         for: 5m
         labels: { severity: page }
         annotations: { summary: "Webhook deliveries staged but not made pending; a producer write may be stuck or failing" }
+      - alert: PayTraySnapshotWriteFailed
+        expr: paytray_snapshot_last_write_success == 0
+        labels: { severity: page }
+        annotations: { summary: "Last snapshot write failed; investigate uncertain state and disk outcome" }
+      - alert: PayTraySnapshotWriteStuck
+        expr: paytray_snapshot_writing == 1
+        for: 5m
+        labels: { severity: page }
+        annotations: { summary: "Snapshot write has been in progress for 5 minutes" }
+      - alert: PayTraySnapshotDirtyStuck
+        expr: paytray_snapshot_dirty == 1
+        for: 10m
+        labels: { severity: warn }
+        annotations: { summary: "Snapshot state has remained dirty for 10 minutes" }
       - alert: PayTrayUnknownStatuses
         expr: ((sum(paytray_webhook_unknown_status) or vector(0)) + (sum(paytray_queue_unknown_status) or vector(0))) > 0
         for: 5m

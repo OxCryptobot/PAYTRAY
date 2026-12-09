@@ -15,45 +15,20 @@ reach a real provider.
 
 `network-policy.yaml` isolates pods labeled `app=paytray-backend` in namespace
 `paytray` for egress, permits DNS to selected CoreDNS pods on UDP/TCP 53, and
-permits TCP 443 only to the example `203.0.113.10/32`. Change the namespace,
-backend labels, DNS namespace/pod selectors, addresses and ports for your
-cluster. DNS is a separate selector-based exception: DNS packets to those pods
-are allowed even if their IPs are private; this is not a general private-network
+permits TCP 443 only to the example `203.0.113.10/32`. This is a direct
+allowlist: replace that `ipBlock.cidr` with an operator-approved, globally
+routable destination CIDR, and add one `ipBlock` peer per additional CIDR.
+Never use `0.0.0.0/0` or rely on an `except` list as the allowlist. Check every
+configured range against your organization's reserved, private, and internal
+address space; Kubernetes does not validate that a CIDR is publicly routable.
+Change the namespace, backend labels, DNS namespace/pod selectors, addresses
+and ports for your cluster.
+
+DNS is a separate selector-based exception: DNS packets to those pods are
+allowed even if their IPs are private; this is not a general private-network
 webhook allowance. NodeLocal DNSCache, service DNAT, host-network DNS and CNI
 behavior may require a different, carefully scoped DNS rule. Do not select an
 untrusted pod as DNS.
-
-The webhook rule uses an IPv4 `/0` **with a complete `except` list**: the first
-entries explicitly exclude unsafe ranges (including metadata in link-local),
-and the rest exclude all addresses other than the example operator-approved
-CIDR. Kubernetes requires every `except` to be a subnet of its containing CIDR;
-for a narrower `ipBlock`, remove non-overlapping exceptions and exclude any
-unsafe subranges that do overlap. Never remove the complement exclusions while
-retaining `/0`: doing so would allow most of the internet. To regenerate the
-complete exception list for one or more approved, non-overlapping public CIDRs,
-run this locally with your CIDRs as arguments and replace the entire list:
-
-```sh
-python3 - 203.0.113.10/32 <<'PY'
-import ipaddress, sys
-blocked = [ipaddress.ip_network(c) for c in (
-    '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8',
-    '169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16')]
-allowed = [ipaddress.ip_network(c, strict=True) for c in sys.argv[1:]]
-if not allowed or any(n.version != 4 for n in allowed):
-    raise SystemExit('Specify at least one IPv4 CIDR')
-if any(a.overlaps(b) for a in allowed for b in blocked):
-    raise SystemExit('An approved CIDR overlaps a blocked range')
-if any(a.overlaps(b) for i, a in enumerate(allowed) for b in allowed[i + 1:]):
-    raise SystemExit('Approved CIDRs must not overlap')
-remaining = [ipaddress.ip_network('0.0.0.0/0')]
-for excluded in blocked + allowed:
-    remaining = [part for net in remaining for part in
-                 (list(net.address_exclude(excluded)) if excluded.subnet_of(net) else [net])]
-for net in blocked + remaining:
-    print('              -', net)
-PY
-```
 
 Apply with `kubectl apply -f ops/egress/network-policy.yaml` only after review.
 NetworkPolicies are **additive**, not explicit global deny rules: any other
@@ -69,8 +44,10 @@ additional narrowly scoped policies; these additions can widen egress.
 ## VM / host nftables
 
 `nftables.conf` is an example **host OUTPUT** filter for locally generated
-traffic from dedicated UID `12345`; replace the UID, public DNS address, webhook
-address and port. Its blocked list precedes all allow rules, so it cannot use a
+traffic from dedicated UID `12345`; replace the UID, DNS resolver address,
+webhook address and port. `192.0.2.53` and `203.0.113.10` are documentation-only
+placeholders, not usable DNS or webhook destinations. Its blocked list precedes
+all allow rules, so it cannot use a
 private or loopback DNS resolver without a carefully reviewed exception. IPv6
 is dropped for the UID. Review the full existing ruleset and, after checking
 syntax and deployment access, load with `nft -f ops/egress/nftables.conf`.
@@ -97,5 +74,6 @@ webhooks, so required database/RPC/other traffic needs separate reviewed rules.
 * Test app-level allowed and disallowed origins and resolved IPs, including DNS
   changes, and confirm any intentionally permitted database/RPC dependencies.
 * Monitor denied traffic and repeat tests after infrastructure or rules change.
-  The repository test checks YAML structure and configured exclusions, not live
-  reachability, firewall syntax, CNI behavior, or a deployed network.
+  The repository test checks policy structure, not live reachability, firewall
+  syntax, CNI behavior, or a deployed network. The documentation-only example
+  addresses are not expected to work.

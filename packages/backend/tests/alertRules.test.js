@@ -33,6 +33,9 @@ describe('prometheus alert rules', () => {
     expect(expressionByAlert.PayTrayWebhookProducerStuck).toBe(
       'sum(paytray_webhook_producer_pending) > 0'
     )
+    expect(expressionByAlert.PayTraySnapshotWriteFailed).toBe('paytray_snapshot_last_write_success == 0')
+    expect(expressionByAlert.PayTraySnapshotWriteStuck).toBe('paytray_snapshot_writing == 1')
+    expect(expressionByAlert.PayTraySnapshotDirtyStuck).toBe('paytray_snapshot_dirty == 1')
   })
 
   it('fills absent gauge inputs and keeps empty/zero denominators non-alerting', async () => {
@@ -73,6 +76,6 @@ describe('prometheus alert rules', () => {
     // Alerts must therefore rely on metric semantics documented here, not infer
     // type from the presence or absence of a "_total" name suffix.
     expect(server).not.toContain('# TYPE paytray_http_requests_total')
-    expect(rules).toContain('# paytray_http_requests_total and paytray_http_errors_total are process counters')
+    expect(rules).toContain('# paytray_http_requests_total, paytray_http_errors_total and paytray_snapshot_write_failures_total are process counters')
   })
 })

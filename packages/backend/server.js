@@ -752,7 +752,7 @@ function getSupportedVerificationChainIds() {
 
 function getDeliveryOwnerWallet(delivery) {
   const hook = extensionHooks.get(delivery.hookId)
-  return hook?.ownerWallet || null
+  return typeof hook?.ownerWallet === 'string' ? hook.ownerWallet.toLowerCase() : null
 }
 
 function canManageQueueJob(job, walletAddress, isAdmin) {
@@ -3136,10 +3136,17 @@ app.post('/api/extensions/hooks', authenticateToken, requireScopes('extensions:*
       throw new ValidationError('callbackUrl is required')
     }
 
+    // Keep the quota check and insertion synchronous, before any snapshot flush can yield.
     let matching = 0
+    let ownerMatching = 0
     for (const hook of extensionHooks.values()) {
-      if (!hook.deletedAt && hook.event === event && ++matching >= config.webhooks.maxFanoutPerEvent) {
+      if (hook.deletedAt || hook.event !== event) continue
+      if (++matching >= config.webhooks.maxFanoutPerEvent) {
         throw new AppError(`Webhook fan-out limit reached for ${event}`, 503)
+      }
+      if (typeof hook.ownerWallet === 'string' && hook.ownerWallet.toLowerCase() === req.walletAddress.toLowerCase() &&
+          ++ownerMatching >= config.webhooks.maxHooksPerOwnerPerEvent) {
+        throw new AppError(`Webhook owner limit reached for ${event}`, 503)
       }
     }
 
@@ -3250,14 +3257,16 @@ app.post('/api/ops/state/persist', authenticateToken, requireScopes('ops:*'), as
 })
 
 app.get('/api/extensions/hooks', authenticateToken, requireScopes('extensions:*'), (req, res) => {
-  const hooks = Array.from(extensionHooks.values()).filter((hook) => !hook.deletedAt && hook.ownerWallet === req.walletAddress)
+  const hooks = Array.from(extensionHooks.values()).filter((hook) => !hook.deletedAt &&
+    typeof hook.ownerWallet === 'string' && hook.ownerWallet.toLowerCase() === req.walletAddress.toLowerCase())
   res.json({ success: true, count: hooks.length, hooks })
 })
 
 app.delete('/api/extensions/hooks/:hookId', authenticateToken, requireScopes('extensions:*'), async (req, res, next) => {
   try {
     const hook = extensionHooks.get(req.params.hookId)
-    if (!hook || hook.ownerWallet !== req.walletAddress) throw new NotFoundError('Webhook hook')
+    if (!hook || typeof hook.ownerWallet !== 'string' ||
+        hook.ownerWallet.toLowerCase() !== req.walletAddress.toLowerCase()) throw new NotFoundError('Webhook hook')
     if (!hook.deletedAt) {
       hook.deletedAt = nowIso()
       markStateDirty()

@@ -78,6 +78,9 @@ export const config = {
     maxFanoutPerEvent: /^\d+$/.test(process.env.WEBHOOK_MAX_FANOUT_PER_EVENT ?? '100')
       ? Number(process.env.WEBHOOK_MAX_FANOUT_PER_EVENT ?? '100')
       : NaN,
+    maxHooksPerOwnerPerEvent: /^\d+$/.test(process.env.WEBHOOK_MAX_HOOKS_PER_OWNER_PER_EVENT ?? '10')
+      ? Number(process.env.WEBHOOK_MAX_HOOKS_PER_OWNER_PER_EVENT ?? '10')
+      : NaN,
     signingSecret: process.env.WEBHOOK_SIGNING_SECRET || null,
     allowedOrigins: (process.env.WEBHOOK_ALLOWED_ORIGINS || '').split(',').map((item) => item.trim()).filter(Boolean),
     allowedIPv4Cidrs: process.env.WEBHOOK_ALLOWED_IPV4_CIDRS ?? null
@@ -103,6 +106,11 @@ export function validateConfig() {
   if (!Number.isSafeInteger(config.webhooks.maxFanoutPerEvent) || config.webhooks.maxFanoutPerEvent < 1 ||
       config.webhooks.maxFanoutPerEvent > MAX_ID_RESERVATION) {
     errors.push(`WEBHOOK_MAX_FANOUT_PER_EVENT must be an integer between 1 and ${MAX_ID_RESERVATION}`)
+  }
+
+  if (!Number.isSafeInteger(config.webhooks.maxHooksPerOwnerPerEvent) || config.webhooks.maxHooksPerOwnerPerEvent < 1 ||
+      config.webhooks.maxHooksPerOwnerPerEvent > MAX_ID_RESERVATION) {
+    errors.push(`WEBHOOK_MAX_HOOKS_PER_OWNER_PER_EVENT must be an integer between 1 and ${MAX_ID_RESERVATION}`)
   }
 
   if (process.env.STATE_REQUIRE_EXISTING !== undefined &&

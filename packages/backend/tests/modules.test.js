@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { ChainVerifier } from '../lib/chainVerifier.js'
 import { embed, cosine, canonicalize, createSemanticSkillScorer, semanticSkillScore } from '../lib/semantic.js'
 
@@ -125,6 +125,59 @@ describe('rate limiter memory bounds', () => {
     expect(rateLimitMap.size).toBe(RATE_LIMIT_MAX_KEYS)
     expect(() => checkRateLimit('live0', 1, 60000)).toThrow('Rate limit exceeded')
     rateLimitMap.clear()
+  })
+
+  it('avoids repeated full scans until an active window expires and then reclaims capacity', async () => {
+    const { checkRateLimit, rateLimitMap, RATE_LIMIT_MAX_KEYS } = await import('../lib/security.js')
+    rateLimitMap.clear()
+    vi.useFakeTimers()
+    vi.setSystemTime(1000)
+    const iterator = vi.spyOn(rateLimitMap, Symbol.iterator)
+    try {
+      for (let i = 0; i < RATE_LIMIT_MAX_KEYS; i += 1) {
+        rateLimitMap.set(`live${i}`, { count: 1, resetAt: i === 0 ? 2000 : 3000 })
+      }
+      for (let i = 0; i < 10; i += 1) {
+        expect(() => checkRateLimit(`new${i}`, 1, 1000)).toThrow('capacity exceeded')
+      }
+      expect(iterator).not.toHaveBeenCalled()
+      vi.setSystemTime(2000)
+      expect(checkRateLimit('new', 1, 1000).remaining).toBe(0)
+      expect(iterator).toHaveBeenCalledTimes(1)
+      expect(rateLimitMap.has('live0')).toBe(false)
+      expect(rateLimitMap.has('live1')).toBe(true)
+      expect(() => checkRateLimit('another', 1, 1000)).toThrow('capacity exceeded')
+      expect(iterator).toHaveBeenCalledTimes(1)
+      vi.setSystemTime(3000)
+      expect(checkRateLimit('another', 1, 1000).remaining).toBe(0)
+      expect(iterator).toHaveBeenCalledTimes(2)
+    } finally {
+      iterator.mockRestore()
+      vi.useRealTimers()
+      rateLimitMap.clear()
+    }
+  })
+
+  it('does not evict a renewed window when its previous expiry triggers a sweep', async () => {
+    const { checkRateLimit, rateLimitMap, RATE_LIMIT_MAX_KEYS } = await import('../lib/security.js')
+    rateLimitMap.clear()
+    vi.useFakeTimers()
+    vi.setSystemTime(1000)
+    try {
+      for (let i = 0; i < RATE_LIMIT_MAX_KEYS; i += 1) {
+        rateLimitMap.set(`live${i}`, { count: 1, resetAt: i === 0 ? 2000 : 3000 })
+      }
+      vi.setSystemTime(2000)
+      checkRateLimit('live0', 2, 2000)
+      expect(() => checkRateLimit('new', 1, 1000)).toThrow('capacity exceeded')
+      expect(rateLimitMap.get('live0')).toEqual({ count: 1, resetAt: 4000 })
+      vi.setSystemTime(3000)
+      expect(checkRateLimit('new', 1, 1000).remaining).toBe(0)
+      expect(rateLimitMap.get('live0')).toEqual({ count: 1, resetAt: 4000 })
+    } finally {
+      vi.useRealTimers()
+      rateLimitMap.clear()
+    }
   })
 })
 

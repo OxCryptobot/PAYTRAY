@@ -88,21 +88,41 @@ export function generateRandomToken(length = 32) {
   return crypto.randomBytes(length).toString('hex')
 }
 
-export const rateLimitMap = new Map()
+class RateLimitMap extends Map {
+  constructor() {
+    super()
+    this.earliestResetAt = Infinity
+  }
+
+  set(key, record) {
+    this.earliestResetAt = Math.min(this.earliestResetAt, record.resetAt)
+    return super.set(key, record)
+  }
+
+  clear() {
+    super.clear()
+    this.earliestResetAt = Infinity
+  }
+}
+
+export const rateLimitMap = new RateLimitMap()
 
 export const RATE_LIMIT_MAX_KEYS = 50000
 
 // Never evict active windows: that would allow attackers to reset other clients' limits.
 export function sweepRateLimits(now = Date.now()) {
+  let earliest = Infinity
   for (const [key, record] of rateLimitMap) {
     if (now >= record.resetAt) rateLimitMap.delete(key)
+    else earliest = Math.min(earliest, record.resetAt)
   }
+  rateLimitMap.earliestResetAt = earliest
 }
 
 export function checkRateLimit(key, limit = config.rateLimit.max, windowMs = config.rateLimit.windowMs) {
   const now = Date.now()
   if (!rateLimitMap.has(key) && rateLimitMap.size >= RATE_LIMIT_MAX_KEYS) {
-    sweepRateLimits(now)
+    if (now >= rateLimitMap.earliestResetAt) sweepRateLimits(now)
     if (rateLimitMap.size >= RATE_LIMIT_MAX_KEYS) {
       throw new RateLimitError('Rate limiter capacity exceeded', Math.max(1, Math.ceil(windowMs / 1000)))
     }

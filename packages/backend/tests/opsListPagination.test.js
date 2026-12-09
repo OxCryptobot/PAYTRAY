@@ -31,6 +31,10 @@ describe('optional scoped list pagination', () => {
       const ownerAuth = await login(owner)
       const otherAuth = await login(other)
       const adminAuth = await login(admin)
+      for (const value of [null, 0, -1, 1.5, '3', {}, true, 9007199254740992]) {
+        expect((await request(app).post('/api/ops/queue/jobs').set('Authorization', ownerAuth)
+          .send({ type: 'example', maxAttempts: value })).status).toBe(400)
+      }
       const hookIds = []
       for (const auth of [ownerAuth, otherAuth, ownerAuth, ownerAuth]) {
         const hook = await request(app).post('/api/extensions/hooks').set('Authorization', auth)

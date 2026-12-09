@@ -33,10 +33,64 @@ const FIELDS = [
     positive: ['QUEUE_UNKNOWN_PRESENT', 'The queue contains records with unknown status.', 'Inspect queue status reporting and affected records.', 'warning']
   },
   {
+    group: 'queue', key: 'pending', type: 'number',
+    unknown: ['QUEUE_PENDING_UNKNOWN', 'The queue pending count is unavailable.', 'Check queue metric reporting.'],
+    zero: ['QUEUE_PENDING_ZERO', 'The queue pending count is zero.', 'Continue monitoring queue statuses.'],
+    positive: ['QUEUE_PENDING_PRESENT', 'Queue jobs are pending.', 'Monitor their age and processing progress.']
+  },
+  {
+    group: 'queue', key: 'processing', type: 'number',
+    unknown: ['QUEUE_PROCESSING_UNKNOWN', 'The queue processing count is unavailable.', 'Check queue metric reporting.'],
+    zero: ['QUEUE_PROCESSING_ZERO', 'The queue processing count is zero.', 'Continue monitoring queue statuses.'],
+    positive: ['QUEUE_PROCESSING_PRESENT', 'Queue jobs are processing.', 'Monitor processing duration and completion.']
+  },
+  {
+    group: 'queue', key: 'failed', type: 'number',
+    unknown: ['QUEUE_FAILED_UNKNOWN', 'The queue failed count is unavailable.', 'Check queue metric reporting.'],
+    zero: ['QUEUE_FAILED_ZERO', 'The queue failed count is zero.', 'Continue monitoring queue statuses.'],
+    positive: ['QUEUE_FAILED_PRESENT', 'Queue jobs have failed.', 'Inspect failed jobs and their retry or review state.', 'warning']
+  },
+  {
+    group: 'queue', key: 'dead', type: 'number',
+    unknown: ['QUEUE_DEAD_UNKNOWN', 'The queue dead count is unavailable.', 'Check queue metric reporting.'],
+    zero: ['QUEUE_DEAD_ZERO', 'The queue dead count is zero.', 'Continue monitoring queue statuses.'],
+    positive: ['QUEUE_DEAD_PRESENT', 'Queue jobs are dead.', 'Inspect dead jobs before taking any recovery action.', 'warning']
+  },
+  {
+    group: 'queue', key: 'manualReview', type: 'number',
+    unknown: ['QUEUE_MANUAL_REVIEW_UNKNOWN', 'The queue manual-review count is unavailable.', 'Check queue metric reporting.'],
+    zero: ['QUEUE_MANUAL_REVIEW_ZERO', 'The queue manual-review count is zero.', 'Continue monitoring queue statuses.'],
+    positive: ['QUEUE_MANUAL_REVIEW_PRESENT', 'Queue jobs require manual review.', 'Inspect the affected jobs and their recorded evidence.', 'warning']
+  },
+  {
     group: 'webhooks', key: 'unknown', type: 'number',
     unknown: ['WEBHOOK_UNKNOWN_UNAVAILABLE', 'The webhook unknown-status count is unavailable.', 'Check webhook metric reporting.'],
     zero: ['WEBHOOK_UNKNOWN_ZERO', 'The webhook unknown-status count is zero.', 'Continue monitoring webhook statuses.'],
     positive: ['WEBHOOK_UNKNOWN_PRESENT', 'Webhooks contain records with unknown status.', 'Inspect webhook status reporting and affected records.', 'warning']
+  },
+  {
+    group: 'webhooks', key: 'pending', type: 'number',
+    unknown: ['WEBHOOK_PENDING_UNKNOWN', 'The webhook pending count is unavailable.', 'Check webhook metric reporting.'],
+    zero: ['WEBHOOK_PENDING_ZERO', 'The webhook pending count is zero.', 'Continue monitoring webhook statuses.'],
+    positive: ['WEBHOOK_PENDING_PRESENT', 'Webhook deliveries are pending.', 'Monitor their age and delivery progress.']
+  },
+  {
+    group: 'webhooks', key: 'processing', type: 'number',
+    unknown: ['WEBHOOK_PROCESSING_UNKNOWN', 'The webhook processing count is unavailable.', 'Check webhook metric reporting.'],
+    zero: ['WEBHOOK_PROCESSING_ZERO', 'No webhook deliveries are processing.', 'Continue monitoring webhook statuses.'],
+    positive: ['WEBHOOK_PROCESSING_PRESENT', 'Webhook deliveries are processing.', 'Monitor delivery duration and completion.']
+  },
+  {
+    group: 'webhooks', key: 'failed', type: 'number',
+    unknown: ['WEBHOOK_FAILED_UNKNOWN', 'The webhook failed count is unavailable.', 'Check webhook metric reporting.'],
+    zero: ['WEBHOOK_FAILED_ZERO', 'The webhook failed count is zero.', 'Continue monitoring webhook statuses.'],
+    positive: ['WEBHOOK_FAILED_PRESENT', 'Webhook deliveries have failed.', 'Inspect failed deliveries and their retry state.', 'warning']
+  },
+  {
+    group: 'webhooks', key: 'dead', type: 'number',
+    unknown: ['WEBHOOK_DEAD_UNKNOWN', 'The webhook dead count is unavailable.', 'Check webhook metric reporting.'],
+    zero: ['WEBHOOK_DEAD_ZERO', 'The webhook dead count is zero.', 'Continue monitoring webhook statuses.'],
+    positive: ['WEBHOOK_DEAD_PRESENT', 'Webhook deliveries are dead.', 'Inspect dead deliveries before taking any recovery action.', 'warning']
   },
   {
     group: 'webhooks', key: 'producerPending', type: 'number',
@@ -70,7 +124,8 @@ function readObject(value, expectedKeys) {
 /**
  * Assess explicit normalized evidence without performing I/O or changing it.
  * Input: { snapshot: { dirty, writing, lastWriteSucceeded, failures },
- *          queue: { unknown }, webhooks: { unknown, producerPending } }.
+ *          queue: { unknown, pending, processing, failed, dead, manualReview },
+ *          webhooks: { unknown, pending, processing, failed, dead, producerPending } }.
  * Flags are booleans, counts are nonnegative safe integers, and null means
  * unavailable/unknown. Every field is required and extra fields are rejected.
  */
@@ -78,8 +133,8 @@ export function assessEtherOperations(input) {
   const root = readObject(input, ['snapshot', 'queue', 'webhooks'])
   const groups = {
     snapshot: readObject(root.snapshot, ['dirty', 'writing', 'lastWriteSucceeded', 'failures']),
-    queue: readObject(root.queue, ['unknown']),
-    webhooks: readObject(root.webhooks, ['unknown', 'producerPending'])
+    queue: readObject(root.queue, ['unknown', 'pending', 'processing', 'failed', 'dead', 'manualReview']),
+    webhooks: readObject(root.webhooks, ['unknown', 'pending', 'processing', 'failed', 'dead', 'producerPending'])
   }
   const observations = FIELDS.map(({ group, key, type, unknown, zero, positive }) => {
     const value = groups[group][key]

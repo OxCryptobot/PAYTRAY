@@ -36,6 +36,7 @@ import { createWebhookDispatcher, createWebhookNetworkPolicy, isAllowedWebhookLi
 import { calculateStreamedAmount, hasUnknownCancellationTime, hasValidWithdrawn } from './lib/streamAccrual.js'
 import { inspectStream } from './lib/reconciliation.js'
 import { computeOperationalBacklogMetrics } from './lib/operationalMetrics.js'
+import { newQueueMaxAttempts, validateQueueAttempts } from './lib/queueAttempts.js'
 import { assessEtherOperations } from './lib/etherAssessment.js'
 import { recordOutcomeAssertion, summarizeOutcomeAssertions } from './lib/outcomeAssertions.js'
 import { JsonRpcProvider } from 'ethers'
@@ -156,6 +157,7 @@ const requestMetrics = {
 
 let stateFlushTimer = null
 let reviewTimer = null
+let selfReviewInProgress = false
 let chainVerifier = null
 
 export function setChainVerifier(verifier) {
@@ -867,15 +869,33 @@ function recordIssuedTokenExpirations(sid, tokens) {
   sessionStore.recordTokenExpirations(sid, access?.exp, refresh?.exp)
 }
 
-function runSelfReview() {
-  pruneSessions()
-  const now = nowIso()
-  selfReview.lastRunAt = now
-  selfReview.runs += 1
-  selfReview.ranking = learner.review(now)
-  selfReview.risk = riskLearner.review(now)
-  markStateDirty()
-  return selfReview
+async function runSelfReview() {
+  if (selfReviewInProgress) throw new ConflictError('Self-review is already in progress')
+  selfReviewInProgress = true
+  try {
+    if (pruneSessions() > 0) markStateDirty()
+    const now = nowIso()
+    const ranking = learner.review(now)
+    const risk = riskLearner.review(now)
+    selfReview.lastRunAt = now
+    selfReview.runs += 1
+    selfReview.ranking = ranking
+    selfReview.risk = risk
+    markStateDirty()
+    await flushStateSnapshot()
+    return selfReview
+  } finally {
+    selfReviewInProgress = false
+  }
+}
+
+export async function runScheduledSelfReview() {
+  if (selfReviewInProgress) return
+  try {
+    await runSelfReview()
+  } catch (error) {
+    logger.error('Scheduled self-review failed', error)
+  }
 }
 
 function assessEventTrust(event, reporterWallet) {
@@ -2718,8 +2738,12 @@ app.get('/api/intelligence/learning/status', authenticateToken, requireScopes('i
   res.json({ success: true, mode: 'experimental_only', features: FEATURES, learning: learner.status(), activeWeights: rankingModel.weights, risk: { features: RISK_FEATURES, learning: riskLearner.status() }, selfReview })
 })
 
-app.post('/api/intelligence/learning/review', authenticateToken, requireScopes('intelligence:*'), (req, res) => {
-  res.json({ success: true, selfReview: runSelfReview() })
+app.post('/api/intelligence/learning/review', authenticateToken, requireScopes('intelligence:*'), async (req, res, next) => {
+  try {
+    res.json({ success: true, selfReview: await runSelfReview() })
+  } catch (error) {
+    next(error)
+  }
 })
 
 app.post('/api/intelligence/learning/rollback', authenticateToken, requireScopes('intelligence:*'), requireLearningMutation, (req, res, next) => {
@@ -2862,16 +2886,37 @@ app.get('/api/ops/audit/journal/verify', authenticateToken, requireScopes('ops:*
 })
 
 app.get('/api/ops/ether/assessment', authenticateToken, requireScopes('ops:*'), (req, res) => {
-  const { dirty, writing, lastWriteSucceeded, failures } = snapshotWriter.status()
+  const snapshot = snapshotWriter.status()
   const operations = computeOperationalBacklogMetrics(queueJobs.values(), webhookDeliveries.values())
   const assessment = assessEtherOperations({
-    snapshot: { dirty, writing, lastWriteSucceeded, failures },
-    queue: { unknown: operations.queue.unknown },
-    webhooks: { unknown: operations.webhooks.unknown, producerPending: operations.webhooks.producerPending }
+    snapshot: {
+      dirty: snapshot.dirty,
+      writing: snapshot.writing,
+      lastWriteSucceeded: snapshot.lastWriteSucceeded,
+      failures: snapshot.failures
+    },
+    queue: {
+      unknown: operations.queue.unknown,
+      pending: operations.queue.pending,
+      processing: operations.queue.processing,
+      failed: operations.queue.failed,
+      dead: operations.queue.dead,
+      manualReview: operations.queue.manualReview
+    },
+    webhooks: {
+      unknown: operations.webhooks.unknown,
+      pending: operations.webhooks.pending,
+      processing: operations.webhooks.processing,
+      failed: operations.webhooks.failed,
+      dead: operations.webhooks.dead,
+      producerPending: operations.webhooks.producerPending
+    }
   })
   res.set('Cache-Control', 'no-store').json({
     success: true, mode: 'read_only_rules', scope: 'process_local',
-    observedAt: nowIso(), assessment
+    observedAt: nowIso(),
+    evidence: { snapshot: { queued: snapshot.queued, lastWriteAttemptAt: snapshot.lastWriteAt } },
+    assessment
   })
 })
 
@@ -2964,6 +3009,7 @@ app.post('/api/ops/queue/jobs', authenticateToken, requireScopes('ops:*'), async
       throw new ValidationError('Job type is required')
     }
 
+    const maxAttempts = newQueueMaxAttempts(req.body.maxAttempts)
     const id = queueJobIds.next()
     const job = {
       id,
@@ -2972,7 +3018,7 @@ app.post('/api/ops/queue/jobs', authenticateToken, requireScopes('ops:*'), async
       payload: req.body.payload || {},
       status: 'pending',
       attempts: 0,
-      maxAttempts: Number(req.body.maxAttempts || 3),
+      maxAttempts,
       createdAt: nowIso(),
       updatedAt: nowIso()
     }
@@ -2996,6 +3042,7 @@ app.post('/api/ops/queue/process', authenticateToken, requireScopes('ops:*'), as
       eligible: (job) => ['pending', 'failed'].includes(job.status) && canManageQueueJob(job, req.walletAddress, isAdmin)
     })
 
+    for (const job of page.records) validateQueueAttempts(job)
     for (const job of page.records) {
 
       job.attempts += 1
@@ -3081,6 +3128,7 @@ app.post('/api/ops/queue/jobs/:jobId/retry', authenticateToken, requireScopes('o
       throw new ConflictError(`Queue job in ${job.status} state cannot be retried`)
     }
 
+    validateQueueAttempts(job)
     job.status = 'pending'
     job.attempts = 0
     job.lastError = null
@@ -3742,7 +3790,7 @@ export async function startServer() {
 
     const reviewInterval = config.learning.reviewIntervalMs
     if (!reviewTimer && reviewInterval > 0) {
-      reviewTimer = setInterval(runSelfReview, reviewInterval)
+      reviewTimer = setInterval(runScheduledSelfReview, reviewInterval)
       reviewTimer.unref()
     }
 

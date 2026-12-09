@@ -95,7 +95,8 @@ The backend currently exposes stable Phase 1 skeleton contracts under `packages/
 	- Challenge issuance is rate limited per wallet and client IP.
 	- Login attempts are rate limited per wallet and client IP.
 	- Client IP uses Express proxy resolution; forwarding headers are ignored by default. Set `TRUST_PROXY_HOPS` to the exact non-negative proxy hop count only when the server is reachable exclusively through trusted proxies that sanitize forwarding headers. Rate limits remain per process.
-	- At the 50,000-key rate-limiter capacity, new keys are rejected without sweeping until the earliest known window expiry; a sweep reclaims expired windows without evicting live keys. A sweep still scans all keys, and a full limiter denies new clients.
+	- The 50,000-key rate limiter maintains one expiry-heap entry per key. At capacity, a new key reclaims at most one expired window in O(log n) without evicting live keys; if none is expired, it returns 429. Explicit full sweeps remain available for maintenance. The index is process-local, adds O(n) memory, and a full limiter denies new clients.
+	- `RATE_LIMIT_WINDOW` must be a positive whole number of milliseconds no greater than 2,147,483,647. `RATE_LIMIT_MAX`, `TOKEN_GEN_LIMIT`, `AUTH_LOGIN_ATTEMPT_LIMIT` and `WALLET_VERIFY_ATTEMPT_LIMIT` must be positive safe integers. `AUTH_CHALLENGE_TTL_SECONDS` and `WALLET_VERIFY_CHALLENGE_TTL_SECONDS` must be whole seconds from 1 to 2,147,483. Invalid values fail startup rather than silently disabling rate checks or breaking challenge expiration; explicitly configured blank or non-integer values are invalid.
 	- JWT access tokens now include scope claims.
 	- Sensitive intelligence/ops/extensions routes enforce scope checks.
 - Durable state:

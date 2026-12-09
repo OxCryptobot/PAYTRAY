@@ -2,6 +2,11 @@ import { parseWebhookOrigin } from './webhookPolicy.js'
 import { createWebhookNetworkPolicy } from './webhookNetwork.js'
 import { MAX_ID_RESERVATION } from './streamIds.js'
 
+function positiveIntegerEnv(name, fallback) {
+  const raw = process.env[name] ?? String(fallback)
+  return /^\d+$/.test(raw) ? Number(raw) : NaN
+}
+
 export const config = {
   env: process.env.NODE_ENV || 'development',
   isDev: process.env.NODE_ENV !== 'production',
@@ -37,19 +42,19 @@ export const config = {
       .split(',')
       .map((item) => item.trim().toLowerCase())
       .filter(Boolean),
-    challengeTTLSeconds: Number.parseInt(process.env.AUTH_CHALLENGE_TTL_SECONDS || '300', 10),
-    loginAttemptLimit: Number.parseInt(process.env.AUTH_LOGIN_ATTEMPT_LIMIT || '20', 10),
-    walletVerifyChallengeTTLSeconds: Number.parseInt(process.env.WALLET_VERIFY_CHALLENGE_TTL_SECONDS || '300', 10),
-    walletVerifyAttemptLimit: Number.parseInt(process.env.WALLET_VERIFY_ATTEMPT_LIMIT || '20', 10)
+    challengeTTLSeconds: positiveIntegerEnv('AUTH_CHALLENGE_TTL_SECONDS', 300),
+    loginAttemptLimit: positiveIntegerEnv('AUTH_LOGIN_ATTEMPT_LIMIT', 20),
+    walletVerifyChallengeTTLSeconds: positiveIntegerEnv('WALLET_VERIFY_CHALLENGE_TTL_SECONDS', 300),
+    walletVerifyAttemptLimit: positiveIntegerEnv('WALLET_VERIFY_ATTEMPT_LIMIT', 20)
   },
   cors: {
     origin: (process.env.CORS_ORIGINS || 'http://localhost:3000,http://localhost:5173').split(','),
     credentials: true
   },
   rateLimit: {
-    windowMs: Number.parseInt(process.env.RATE_LIMIT_WINDOW || '60000', 10),
-    max: Number.parseInt(process.env.RATE_LIMIT_MAX || '100', 10),
-    tokenGenLimit: Number.parseInt(process.env.TOKEN_GEN_LIMIT || '10', 10)
+    windowMs: positiveIntegerEnv('RATE_LIMIT_WINDOW', 60000),
+    max: positiveIntegerEnv('RATE_LIMIT_MAX', 100),
+    tokenGenLimit: positiveIntegerEnv('TOKEN_GEN_LIMIT', 10)
   },
   payments: {
     settlementChainId: Number.parseInt(process.env.SETTLEMENT_CHAIN_ID || '8453', 10),
@@ -97,6 +102,20 @@ export const config = {
 
 export function validateConfig() {
   const errors = []
+
+  for (const [name, value, max] of [
+    ['RATE_LIMIT_WINDOW', config.rateLimit.windowMs, 2147483647],
+    ['RATE_LIMIT_MAX', config.rateLimit.max, Number.MAX_SAFE_INTEGER],
+    ['TOKEN_GEN_LIMIT', config.rateLimit.tokenGenLimit, Number.MAX_SAFE_INTEGER],
+    ['AUTH_LOGIN_ATTEMPT_LIMIT', config.auth.loginAttemptLimit, Number.MAX_SAFE_INTEGER],
+    ['WALLET_VERIFY_ATTEMPT_LIMIT', config.auth.walletVerifyAttemptLimit, Number.MAX_SAFE_INTEGER],
+    ['AUTH_CHALLENGE_TTL_SECONDS', config.auth.challengeTTLSeconds, 2147483],
+    ['WALLET_VERIFY_CHALLENGE_TTL_SECONDS', config.auth.walletVerifyChallengeTTLSeconds, 2147483]
+  ]) {
+    if (!Number.isSafeInteger(value) || value < 1 || value > max) {
+      errors.push(`${name} must be an integer between 1 and ${max}`)
+    }
+  }
 
   if (!Number.isSafeInteger(config.auth.challengeMaxPending) || config.auth.challengeMaxPending < 1 ||
       config.auth.challengeMaxPending > 10000) {

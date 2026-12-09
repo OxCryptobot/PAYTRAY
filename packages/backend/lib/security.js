@@ -89,19 +89,97 @@ export function generateRandomToken(length = 32) {
 }
 
 class RateLimitMap extends Map {
-  constructor() {
-    super()
-    this.earliestResetAt = Infinity
+  #heap = []
+  #positions = new Map()
+
+  get earliestResetAt() {
+    return this.#heap[0]?.resetAt ?? Infinity
+  }
+
+  get indexedSize() {
+    return this.#heap.length
+  }
+
+  #swap(a, b) {
+    const heap = this.#heap
+    const node = heap[a]
+    heap[a] = heap[b]
+    heap[b] = node
+    this.#positions.set(heap[a].key, a)
+    this.#positions.set(heap[b].key, b)
+  }
+
+  #repair(index) {
+    const heap = this.#heap
+    while (index > 0) {
+      const parent = Math.floor((index - 1) / 2)
+      if (heap[parent].resetAt <= heap[index].resetAt) break
+      this.#swap(parent, index)
+      index = parent
+    }
+    while (index < heap.length) {
+      const left = index * 2 + 1
+      const right = left + 1
+      let smallest = index
+      if (left < heap.length && heap[left].resetAt < heap[smallest].resetAt) smallest = left
+      if (right < heap.length && heap[right].resetAt < heap[smallest].resetAt) smallest = right
+      if (smallest === index) break
+      this.#swap(index, smallest)
+      index = smallest
+    }
   }
 
   set(key, record) {
-    this.earliestResetAt = Math.min(this.earliestResetAt, record.resetAt)
-    return super.set(key, record)
+    const resetAt = Number(record.resetAt)
+    const expiry = Number.isNaN(resetAt) ? Infinity : resetAt
+    const index = this.#positions.get(key)
+    super.set(key, record)
+    if (index === undefined) {
+      this.#positions.set(key, this.#heap.length)
+      this.#heap.push({ key, resetAt: expiry })
+      this.#repair(this.#heap.length - 1)
+    } else if (this.#heap[index].resetAt !== expiry) {
+      this.#heap[index].resetAt = expiry
+      this.#repair(index)
+    }
+    return this
+  }
+
+  delete(key) {
+    const index = this.#positions.get(key)
+    if (index === undefined) return false
+    const last = this.#heap.pop()
+    this.#positions.delete(key)
+    super.delete(key)
+    if (index < this.#heap.length) {
+      this.#heap[index] = last
+      this.#positions.set(last.key, index)
+      this.#repair(index)
+    }
+    return true
   }
 
   clear() {
     super.clear()
-    this.earliestResetAt = Infinity
+    this.#heap = []
+    this.#positions.clear()
+  }
+
+  reclaimExpired(now, maxRemovals = Infinity) {
+    let removed = 0
+    while (removed < maxRemovals && this.#heap.length && now >= this.#heap[0].resetAt) {
+      const { key } = this.#heap[0]
+      const record = this.get(key)
+      // Recheck the live record: callers can mutate values obtained from the map.
+      if (now >= record.resetAt) {
+        this.delete(key)
+        removed += 1
+      } else {
+        this.set(key, record)
+        // NaN expiries do not expire, even when now is Infinity.
+        if (this.earliestResetAt === Infinity && Number.isNaN(Number(record.resetAt))) break
+      }
+    }
   }
 }
 
@@ -111,18 +189,17 @@ export const RATE_LIMIT_MAX_KEYS = 50000
 
 // Never evict active windows: that would allow attackers to reset other clients' limits.
 export function sweepRateLimits(now = Date.now()) {
-  let earliest = Infinity
+  // Explicit sweeps also reconcile resetAt changes made directly on map values.
   for (const [key, record] of rateLimitMap) {
     if (now >= record.resetAt) rateLimitMap.delete(key)
-    else earliest = Math.min(earliest, record.resetAt)
+    else rateLimitMap.set(key, record)
   }
-  rateLimitMap.earliestResetAt = earliest
 }
 
 export function checkRateLimit(key, limit = config.rateLimit.max, windowMs = config.rateLimit.windowMs) {
   const now = Date.now()
   if (!rateLimitMap.has(key) && rateLimitMap.size >= RATE_LIMIT_MAX_KEYS) {
-    if (now >= rateLimitMap.earliestResetAt) sweepRateLimits(now)
+    if (now >= rateLimitMap.earliestResetAt) rateLimitMap.reclaimExpired(now, 1)
     if (rateLimitMap.size >= RATE_LIMIT_MAX_KEYS) {
       throw new RateLimitError('Rate limiter capacity exceeded', Math.max(1, Math.ceil(windowMs / 1000)))
     }

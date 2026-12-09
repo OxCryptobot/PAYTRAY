@@ -37,6 +37,16 @@ describe('snapshot persistence diagnostics', () => {
         dirty: true, writing: false, failures: 1, lastWriteSucceeded: false
       })
       expect(JSON.stringify(slo.body)).not.toContain('private disk failure')
+      const ether = await request(app).get('/api/ops/ether/assessment').set('Authorization', authorization)
+      expect(ether.status).toBe(200)
+      expect(ether.headers['cache-control']).toBe('no-store')
+      expect(ether.body).toMatchObject({ success: true, mode: 'read_only_rules', scope: 'process_local',
+        assessment: { severity: 'warning', evidenceComplete: true } })
+      expect(ether.body.assessment.observations).toEqual(expect.arrayContaining([
+        expect.objectContaining({ code: 'SNAPSHOT_LAST_WRITE_FAILED', value: false }),
+        expect.objectContaining({ code: 'SNAPSHOT_FAILURES_OBSERVED', value: 1 })
+      ]))
+      expect(JSON.stringify(ether.body)).not.toContain('private disk failure')
       const metrics = await request(app).get('/metrics').set('Authorization', authorization)
       expect(metrics.text).toContain('paytray_snapshot_write_failures_total 1\n')
       expect(metrics.text).toContain('paytray_snapshot_last_write_success 0\n')
@@ -46,6 +56,11 @@ describe('snapshot persistence diagnostics', () => {
       expect(recovered.text).toContain('paytray_snapshot_write_failures_total 1\n')
       expect(recovered.text).toContain('paytray_snapshot_last_write_success 1\n')
       expect(recovered.text).toContain('paytray_snapshot_dirty 0\n')
+      const etherRecovered = await request(app).get('/api/ops/ether/assessment').set('Authorization', authorization)
+      expect(etherRecovered.body.assessment.observations).toEqual(expect.arrayContaining([
+        expect.objectContaining({ code: 'SNAPSHOT_LAST_WRITE_SUCCEEDED', value: true }),
+        expect.objectContaining({ code: 'SNAPSHOT_FAILURES_OBSERVED', value: 1 })
+      ]))
 
       const failBetweenScrapes = vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('private disk failure'))
       try {

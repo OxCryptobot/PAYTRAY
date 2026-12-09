@@ -30,6 +30,7 @@ function withImplicitHead(ids) {
 
 const OPS_SCOPES = {
   'GET /api/ops/slo': 'ops:*',
+  'GET /api/ops/ether/assessment': 'ops:*',
   'GET /api/ops/audit/journal/verify': 'ops:*',
   'POST /api/ops/chains/enable': 'admin:*',
   'GET /api/ops/chains': 'ops:*',

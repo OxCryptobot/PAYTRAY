@@ -36,6 +36,7 @@ import { createWebhookDispatcher, createWebhookNetworkPolicy, isAllowedWebhookLi
 import { calculateStreamedAmount, hasUnknownCancellationTime, hasValidWithdrawn } from './lib/streamAccrual.js'
 import { inspectStream } from './lib/reconciliation.js'
 import { computeOperationalBacklogMetrics } from './lib/operationalMetrics.js'
+import { assessEtherOperations } from './lib/etherAssessment.js'
 import { recordOutcomeAssertion, summarizeOutcomeAssertions } from './lib/outcomeAssertions.js'
 import { JsonRpcProvider } from 'ethers'
 import {
@@ -2858,6 +2859,20 @@ app.post('/api/intelligence/risk/payments/score', authenticateToken, requireScop
 
 app.get('/api/ops/audit/journal/verify', authenticateToken, requireScopes('ops:*'), (req, res) => {
   res.json({ verification: auditJournal.verifyChain() })
+})
+
+app.get('/api/ops/ether/assessment', authenticateToken, requireScopes('ops:*'), (req, res) => {
+  const { dirty, writing, lastWriteSucceeded, failures } = snapshotWriter.status()
+  const operations = computeOperationalBacklogMetrics(queueJobs.values(), webhookDeliveries.values())
+  const assessment = assessEtherOperations({
+    snapshot: { dirty, writing, lastWriteSucceeded, failures },
+    queue: { unknown: operations.queue.unknown },
+    webhooks: { unknown: operations.webhooks.unknown, producerPending: operations.webhooks.producerPending }
+  })
+  res.set('Cache-Control', 'no-store').json({
+    success: true, mode: 'read_only_rules', scope: 'process_local',
+    observedAt: nowIso(), assessment
+  })
 })
 
 app.get('/api/ops/slo', authenticateToken, requireScopes('ops:*'), (req, res) => {

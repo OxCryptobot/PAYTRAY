@@ -14,10 +14,26 @@ function deferred() {
   return { promise, resolve, reject }
 }
 
+function actionSequences(actions, maxLength) {
+  const sequences = [[]]
+  let frontier = [[]]
+  for (let length = 1; length <= maxLength; length += 1) {
+    frontier = frontier.flatMap((sequence) => actions.map((action) => [...sequence, action]))
+    sequences.push(...frontier)
+  }
+  return sequences
+}
+
 describe('SnapshotWriter', () => {
   it('reports actual write attempts, dirty state, in-flight work and recovery without exposing errors', async () => {
     const deferredWrite = deferred()
-    const save = vi.fn().mockImplementationOnce(() => deferredWrite.promise).mockResolvedValueOnce()
+    const writeStarted = deferred()
+    const save = vi.fn()
+      .mockImplementationOnce(() => {
+        writeStarted.resolve()
+        return deferredWrite.promise
+      })
+      .mockResolvedValueOnce()
     const writer = new SnapshotWriter(() => ({}), save)
     expect(writer.status()).toEqual({
       dirty: false, writing: false, queued: false, failures: 0, lastWriteSucceeded: null, lastWriteAt: null
@@ -25,7 +41,8 @@ describe('SnapshotWriter', () => {
     writer.markDirty()
     const first = writer.flush()
     expect(writer.status()).toMatchObject({ dirty: true, queued: true, writing: false })
-    await vi.waitFor(() => expect(writer.status().writing).toBe(true))
+    await writeStarted.promise
+    expect(writer.status().writing).toBe(true)
     const queued = writer.flush()
     expect(writer.status()).toMatchObject({ dirty: true, queued: true, writing: true })
     const failure = expect(first).rejects.toThrow('private disk path')
@@ -50,19 +67,62 @@ describe('SnapshotWriter', () => {
     })
   })
 
+  it('recovers when a queued capture fails after an overlapping write succeeds', async () => {
+    const firstWrite = deferred()
+    const firstStarted = deferred()
+    let value = 1
+    let captures = 0
+    const saved = []
+    const writer = new SnapshotWriter(() => {
+      captures += 1
+      if (captures === 2) throw new Error('queued capture failed')
+      return { value }
+    }, async (snapshot) => {
+      saved.push(snapshot.value)
+      if (saved.length === 1) {
+        firstStarted.resolve()
+        await firstWrite.promise
+      }
+    })
+
+    writer.markDirty()
+    const first = writer.flush()
+    await firstStarted.promise
+    value = 2
+    writer.markDirty()
+    const queued = writer.flush()
+    firstWrite.resolve()
+
+    await expect(first).resolves.toBe(true)
+    await expect(queued).rejects.toThrow('queued capture failed')
+    expect(writer.status()).toMatchObject({
+      dirty: true, writing: false, queued: false, failures: 1, lastWriteSucceeded: false
+    })
+    await expect(writer.flush()).resolves.toBe(true)
+    expect(saved).toEqual([1, 2])
+    expect(writer.status()).toMatchObject({
+      dirty: false, writing: false, queued: false, failures: 1, lastWriteSucceeded: true
+    })
+  })
+
   it('serializes overlapping flushes and preserves mutations during a write', async () => {
     const firstWrite = deferred()
+    const writeStarted = deferred()
     let value = 1
     const snapshots = []
     const save = vi.fn(async (snapshot) => {
       snapshots.push(snapshot.value)
-      if (snapshots.length === 1) await firstWrite.promise
+      if (snapshots.length === 1) {
+        writeStarted.resolve()
+        await firstWrite.promise
+      }
     })
 
     const writer = new SnapshotWriter(() => ({ value }), save)
     writer.markDirty()
     const first = writer.flush()
-    await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(1))
+    await writeStarted.promise
+    expect(save).toHaveBeenCalledTimes(1)
     value = 2
     writer.markDirty()
     const second = writer.flush()
@@ -93,15 +153,20 @@ describe('SnapshotWriter', () => {
 
   it('coalesces queued flushes while retaining mutations made during the active write', async () => {
     const firstWrite = deferred()
+    const writeStarted = deferred()
     let value = 1
     const snapshots = []
     const writer = new SnapshotWriter(() => ({ value }), async (snapshot) => {
       snapshots.push(snapshot.value)
-      if (snapshots.length === 1) await firstWrite.promise
+      if (snapshots.length === 1) {
+        writeStarted.resolve()
+        await firstWrite.promise
+      }
     })
     writer.markDirty()
     const first = writer.flush()
-    await vi.waitFor(() => expect(snapshots).toEqual([1]))
+    await writeStarted.promise
+    expect(snapshots).toEqual([1])
     value = 2
     writer.markDirty()
     const queued = Array.from({ length: 1000 }, () => writer.flush())
@@ -114,15 +179,84 @@ describe('SnapshotWriter', () => {
     await expect(writer.flush()).resolves.toBe(false)
   })
 
+  it.each(actionSequences(['markDirty', 'flush', 'force'], 3).map((actions) => ({ actions })))(
+    'matches queued-write behavior for action sequence %j',
+    async ({ actions }) => {
+      const firstWrite = deferred()
+      const firstStarted = deferred()
+      const secondWrite = deferred()
+      const secondStarted = deferred()
+      const snapshots = []
+      let value = 1
+      const writer = new SnapshotWriter(() => ({ value }), async (snapshot) => {
+        snapshots.push(snapshot.value)
+        if (snapshots.length === 1) {
+          firstStarted.resolve()
+          await firstWrite.promise
+        } else if (snapshots.length === 2) {
+          secondStarted.resolve()
+          await secondWrite.promise
+        }
+      })
+
+      writer.markDirty()
+      const first = writer.flush()
+      await firstStarted.promise
+
+      let queued
+      let forced = false
+      for (const action of actions) {
+        if (action === 'markDirty') {
+          value += 1
+          writer.markDirty()
+        } else {
+          const request = writer.flush(action === 'force')
+          if (queued) expect(request).toBe(queued)
+          else queued = request
+          forced ||= action === 'force'
+        }
+      }
+
+      firstWrite.resolve()
+      await expect(first).resolves.toBe(true)
+      const shouldWriteAgain = Boolean(queued) && (forced || value !== 1)
+      if (queued && shouldWriteAgain) {
+        await secondStarted.promise
+        expect(snapshots).toEqual([1, value])
+        secondWrite.resolve()
+        await expect(queued).resolves.toBe(true)
+      } else if (queued) {
+        await expect(queued).resolves.toBe(false)
+        expect(snapshots).toEqual([1])
+      } else {
+        expect(snapshots).toEqual([1])
+      }
+
+      expect(writer.status()).toMatchObject({
+        dirty: !shouldWriteAgain && value !== 1,
+        writing: false,
+        queued: false,
+        failures: 0,
+        lastWriteSucceeded: true
+      })
+      expect(snapshots).toHaveLength(shouldWriteAgain ? 2 : 1)
+    }
+  )
+
   it('preserves a forced queued request and propagates shared failures without clearing dirty state', async () => {
     const firstWrite = deferred()
+    const writeStarted = deferred()
     const save = vi.fn()
-      .mockImplementationOnce(() => firstWrite.promise)
+      .mockImplementationOnce(() => {
+        writeStarted.resolve()
+        return firstWrite.promise
+      })
       .mockRejectedValueOnce(new Error('coalesced write failed'))
       .mockResolvedValue()
     const writer = new SnapshotWriter(() => ({}), save)
     const first = writer.flush(true)
-    await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(1))
+    await writeStarted.promise
+    expect(save).toHaveBeenCalledTimes(1)
     const queued = writer.flush()
     expect(writer.flush(true)).toBe(queued)
     const failure = expect(queued).rejects.toThrow('coalesced write failed')
@@ -136,16 +270,22 @@ describe('SnapshotWriter', () => {
 
   it('fails every queued waiter on a failed shared save and retries the unsaved revision', async () => {
     const firstWrite = deferred()
+    const writeStarted = deferred()
     let value = 1
     const saved = []
     const save = vi.fn()
-      .mockImplementationOnce(async (snapshot) => { saved.push(snapshot.value); await firstWrite.promise })
+      .mockImplementationOnce(async (snapshot) => {
+        saved.push(snapshot.value)
+        writeStarted.resolve()
+        await firstWrite.promise
+      })
       .mockRejectedValueOnce(new Error('disk failure'))
       .mockImplementationOnce(async (snapshot) => { saved.push(snapshot.value) })
     const writer = new SnapshotWriter(() => ({ value }), save)
     writer.markDirty()
     const first = writer.flush()
-    await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(1))
+    await writeStarted.promise
+    expect(save).toHaveBeenCalledTimes(1)
     value = 2
     writer.markDirty()
     const waiters = Array.from({ length: 10 }, () => writer.flush())

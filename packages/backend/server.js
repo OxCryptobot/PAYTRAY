@@ -30,6 +30,7 @@ import { LEARNING_TRUST_POLICY, migrateLearningTrust } from './lib/learningTrust
 import { SessionStore } from './lib/sessions.js'
 import { createSemanticSkillScorer } from './lib/semantic.js'
 import { recoverWebhookDelivery } from './lib/webhookRecovery.js'
+import { WebhookHookIndex } from './lib/webhookHookIndex.js'
 import { isWebhookDestinationAllowed } from './lib/webhookPolicy.js'
 import { createWebhookDispatcher, createWebhookNetworkPolicy, isAllowedWebhookLiteral } from './lib/webhookNetwork.js'
 import { calculateStreamedAmount, hasUnknownCancellationTime, hasValidWithdrawn } from './lib/streamAccrual.js'
@@ -107,6 +108,7 @@ const paymentWithdrawIdempotency = new Map()
 const streamIdAllocator = new StreamIdAllocator(paymentStreams, markStateDirty)
 const queueJobs = new Map()
 const extensionHooks = new Map()
+const webhookHookIndex = new WebhookHookIndex()
 const webhookDeliveries = new Map()
 const queueJobIds = new NumericIdAllocator(queueJobs, 'queue job', markStateDirty)
 const extensionHookIds = new NumericIdAllocator(extensionHooks, 'extension hook', markStateDirty)
@@ -359,7 +361,10 @@ function restoreState(snapshot) {
   for (const [key, value] of safeArray(snapshot.queueJobs)) queueJobs.set(key, value)
   for (const [key, value] of safeArray(snapshot.paymentCreateIdempotency)) paymentCreateIdempotency.set(key, value)
   for (const [key, value] of safeArray(snapshot.paymentWithdrawIdempotency)) paymentWithdrawIdempotency.set(key, value)
-  for (const [key, value] of safeArray(snapshot.extensionHooks)) extensionHooks.set(key, value)
+  for (const [key, value] of safeArray(snapshot.extensionHooks)) {
+    extensionHooks.set(key, value)
+    webhookHookIndex.add(value)
+  }
   for (const [key, value] of safeArray(snapshot.webhookDeliveries)) {
     if (recoverWebhookDelivery(value, nowIso())) markStateDirty()
     webhookDeliveries.set(key, value)
@@ -372,7 +377,7 @@ async function flushStateSnapshot(force = false) {
 
 function prepareWebhookDeliveries(eventName) {
   const hooks = []
-  for (const hook of extensionHooks.values()) {
+  for (const hook of webhookHookIndex.candidates(eventName)) {
     if (hook.deletedAt || hook.event !== eventName) continue
     if (hooks.length === config.webhooks.maxFanoutPerEvent) {
       throw new AppError(`Webhook fan-out limit exceeded for ${eventName}`, 503)
@@ -3156,7 +3161,7 @@ app.post('/api/extensions/hooks', authenticateToken, requireScopes('extensions:*
     // Keep the quota check and insertion synchronous, before any snapshot flush can yield.
     let matching = 0
     let ownerMatching = 0
-    for (const hook of extensionHooks.values()) {
+    for (const hook of webhookHookIndex.candidates(event)) {
       if (hook.deletedAt || hook.event !== event) continue
       if (++matching >= config.webhooks.maxFanoutPerEvent) {
         throw new AppError(`Webhook fan-out limit reached for ${event}`, 503)
@@ -3176,6 +3181,7 @@ app.post('/api/extensions/hooks', authenticateToken, requireScopes('extensions:*
       createdAt: nowIso()
     }
     extensionHooks.set(id, hook)
+    webhookHookIndex.add(hook)
     markStateDirty()
 
     await flushStateSnapshot()
@@ -3285,6 +3291,7 @@ app.delete('/api/extensions/hooks/:hookId', authenticateToken, requireScopes('ex
     if (!hook || typeof hook.ownerWallet !== 'string' ||
         hook.ownerWallet.toLowerCase() !== req.walletAddress.toLowerCase()) throw new NotFoundError('Webhook hook')
     if (!hook.deletedAt) {
+      webhookHookIndex.remove(hook)
       hook.deletedAt = nowIso()
       markStateDirty()
     }

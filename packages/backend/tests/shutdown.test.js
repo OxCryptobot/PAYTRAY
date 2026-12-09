@@ -3,6 +3,7 @@ import { spawn } from 'child_process'
 import fs from 'fs/promises'
 import os from 'os'
 import path from 'path'
+import { randomUUID } from 'crypto'
 import { Wallet } from 'ethers'
 
 async function startBackend(statePath, extraEnv = {}) {
@@ -51,6 +52,91 @@ async function startBackend(statePath, extraEnv = {}) {
 }
 
 describe('server shutdown persistence', () => {
+  it('restores acknowledged payment dispute creation and resolution after abrupt restarts', async () => {
+    const dir = path.join(process.cwd(), `.dispute-restart-${randomUUID()}`)
+    await fs.mkdir(dir)
+    const processes = []
+    try {
+      const statePath = path.join(dir, 'state.json')
+      const sender = Wallet.createRandom()
+      const recipient = Wallet.createRandom()
+      const admin = Wallet.createRandom()
+      const env = { STATE_FLUSH_INTERVAL_MS: '600000', ADMIN_WALLETS: admin.address }
+      let server = await startBackend(statePath, env)
+      processes.push(server)
+      const post = (route, body, token) => fetch(`${server.url}${route}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify(body)
+      })
+      const login = async (wallet) => {
+        const { challenge } = await (await post('/api/auth/challenge', { wallet: wallet.address })).json()
+        const response = await post('/api/auth/login', {
+          wallet: wallet.address, signature: await wallet.signMessage(challenge.message),
+          challengeId: challenge.id, message: challenge.message
+        })
+        expect(response.status).toBe(200)
+        return (await response.json()).tokens.accessToken
+      }
+      const senderToken = await login(sender)
+      const adminToken = await login(admin)
+      const create = await post('/api/payments/streams', {
+        recipientWallet: recipient.address, token: 'USDC', amount: 10, duration: 3600
+      }, senderToken)
+      expect(create.status).toBe(200)
+      const id = (await create.json()).stream.id
+      const disputeRoute = `/api/payments/streams/${id}/dispute`
+      expect((await post(disputeRoute, { reason: 'unauthorized' }, adminToken)).status).toBe(403)
+      expect((await post(disputeRoute, { reason: ' ' }, senderToken)).status).toBe(400)
+      expect((await post(`${disputeRoute}/resolve`, { resolution: 'premature' }, adminToken)).status).toBe(409)
+      const opened = await post(disputeRoute, { reason: 'service issue' }, senderToken)
+      expect(opened.status).toBe(200)
+      const openState = (await opened.json()).disputeState
+      server.child.kill('SIGKILL')
+      expect((await server.exited).signal).toBe('SIGKILL')
+
+      server = await startBackend(statePath, env)
+      processes.push(server)
+      const readStream = () => fetch(`${server.url}/api/payments/streams/${id}`, {
+        headers: { authorization: `Bearer ${senderToken}` }
+      })
+      let restored = await readStream()
+      expect(restored.status).toBe(200)
+      expect((await restored.json()).stream.disputeState).toEqual(openState)
+      const signals = await fetch(`${server.url}/api/trust/signals/${recipient.address}`, {
+        headers: { authorization: `Bearer ${adminToken}` }
+      })
+      expect(signals.status).toBe(200)
+      expect((await signals.json()).signals).toEqual([
+        expect.objectContaining({ type: 'dispute_record', status: 'open', createdBy: sender.address.toLowerCase() })
+      ])
+      expect((await post(disputeRoute, { reason: 'again' }, senderToken)).status).toBe(409)
+      expect((await post(`${disputeRoute}/resolve`, { resolution: 'dismissed' }, senderToken)).status).toBe(403)
+      const resolved = await post(`${disputeRoute}/resolve`, { resolution: 'reviewed', outcome: 'dismissed' }, adminToken)
+      expect(resolved.status).toBe(200)
+      const resolvedState = (await resolved.json()).disputeState
+      server.child.kill('SIGKILL')
+      expect((await server.exited).signal).toBe('SIGKILL')
+
+      server = await startBackend(statePath, env)
+      processes.push(server)
+      restored = await readStream()
+      expect(restored.status).toBe(200)
+      expect((await restored.json()).stream.disputeState).toEqual(resolvedState)
+      expect((await post(`${disputeRoute}/resolve`, { resolution: 'again' }, adminToken)).status).toBe(409)
+      expect((await post(disputeRoute, { reason: 'again' }, senderToken)).status).toBe(409)
+      const snapshot = JSON.parse(await fs.readFile(statePath, 'utf8'))
+      expect(snapshot.trustSignals).toHaveLength(1)
+      expect(snapshot.idHighWater.trustSignals).toBe(1)
+    } finally {
+      for (const process of processes) {
+        if (process.child.exitCode === null && process.child.signalCode === null) process.child.kill('SIGTERM')
+        await process.exited
+      }
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  }, 20000)
+
   it('persists experimental ranking training on a subsequent scheduled snapshot', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'paytray-ranking-snapshot-'))
     let server

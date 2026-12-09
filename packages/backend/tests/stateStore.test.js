@@ -15,6 +15,41 @@ function deferred() {
 }
 
 describe('SnapshotWriter', () => {
+  it('reports actual write attempts, dirty state, in-flight work and recovery without exposing errors', async () => {
+    const deferredWrite = deferred()
+    const save = vi.fn().mockImplementationOnce(() => deferredWrite.promise).mockResolvedValueOnce()
+    const writer = new SnapshotWriter(() => ({}), save)
+    expect(writer.status()).toEqual({
+      dirty: false, writing: false, queued: false, failures: 0, lastWriteSucceeded: null, lastWriteAt: null
+    })
+    writer.markDirty()
+    const first = writer.flush()
+    expect(writer.status()).toMatchObject({ dirty: true, queued: true, writing: false })
+    await vi.waitFor(() => expect(writer.status().writing).toBe(true))
+    const queued = writer.flush()
+    expect(writer.status()).toMatchObject({ dirty: true, queued: true, writing: true })
+    const failure = expect(first).rejects.toThrow('private disk path')
+    deferredWrite.reject(new Error('private disk path'))
+    await failure
+    await expect(queued).resolves.toBe(true)
+    expect(writer.status()).toMatchObject({
+      dirty: false, writing: false, queued: false, failures: 1, lastWriteSucceeded: true
+    })
+    expect(writer.status().lastWriteAt).toMatch(/^\d{4}-\d\d-\d\dT/)
+    expect(JSON.stringify(writer.status())).not.toContain('private disk path')
+    await expect(writer.flush()).resolves.toBe(false)
+    expect(writer.status().failures).toBe(1)
+  })
+
+  it('records capture failures and leaves the revision dirty', async () => {
+    const writer = new SnapshotWriter(() => { throw new Error('capture failed') }, vi.fn())
+    writer.markDirty()
+    await expect(writer.flush()).rejects.toThrow('capture failed')
+    expect(writer.status()).toMatchObject({
+      dirty: true, writing: false, queued: false, failures: 1, lastWriteSucceeded: false
+    })
+  })
+
   it('serializes overlapping flushes and preserves mutations during a write', async () => {
     const firstWrite = deferred()
     let value = 1

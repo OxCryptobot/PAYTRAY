@@ -187,10 +187,25 @@ export class SnapshotWriter {
     this.savedRevision = 0
     this.tail = Promise.resolve()
     this.pending = null
+    this.writeFailures = 0
+    this.lastWriteSucceeded = null
+    this.lastWriteAt = null
+    this.writing = false
   }
 
   markDirty() {
     this.revision += 1
+  }
+
+  status() {
+    return {
+      dirty: this.revision !== this.savedRevision,
+      writing: this.writing,
+      queued: this.pending !== null,
+      failures: this.writeFailures,
+      lastWriteSucceeded: this.lastWriteSucceeded,
+      lastWriteAt: this.lastWriteAt
+    }
   }
 
   flush(force = false) {
@@ -203,10 +218,21 @@ export class SnapshotWriter {
       this.pending = null
       if (!pending.force && this.revision === this.savedRevision) return false
       const revision = this.revision
-      const snapshot = this.capture()
-      await this.save(snapshot)
-      this.savedRevision = revision
-      return true
+      this.writing = true
+      try {
+        const snapshot = this.capture()
+        await this.save(snapshot)
+        this.savedRevision = revision
+        this.lastWriteSucceeded = true
+        return true
+      } catch (error) {
+        this.writeFailures += 1
+        this.lastWriteSucceeded = false
+        throw error
+      } finally {
+        this.lastWriteAt = new Date().toISOString()
+        this.writing = false
+      }
     })
     pending.promise = operation
     this.pending = pending

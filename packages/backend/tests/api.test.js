@@ -2,6 +2,8 @@ import { describe, it, expect, vi } from 'vitest'
 import request from 'supertest'
 import { Wallet } from 'ethers'
 import fs from 'fs/promises'
+import path from 'path'
+import { randomUUID } from 'crypto'
 import http from 'http'
 import dns from 'node:dns'
 import undici from 'undici'
@@ -2867,6 +2869,83 @@ describe('PayTray backend skeleton', () => {
       .set('Authorization', `Bearer ${tokenA}`)
 
     expect(response.status).toBe(403)
+  })
+
+  it.each([
+    ['creation', 'before rename'],
+    ['creation', 'after rename'],
+    ['resolution', 'before rename'],
+    ['resolution', 'after rename']
+  ])('reports %s snapshot failures %s without claiming rollback', async (transition, failurePoint) => {
+    const dir = path.join(process.cwd(), `.dispute-failure-${randomUUID()}`)
+    await fs.mkdir(dir)
+    const previousPath = config.state.filePath
+    const previousAdmins = config.auth.adminWallets
+    const sender = Wallet.createRandom()
+    const recipient = Wallet.createRandom()
+    const admin = Wallet.createRandom()
+    config.state.filePath = path.join(dir, 'state.json')
+    config.auth.adminWallets = [admin.address.toLowerCase()]
+    let failureSpy
+    try {
+      const senderToken = await loginWallet(sender)
+      const adminToken = await loginWallet(admin)
+      const created = await request(app).post('/api/payments/streams')
+        .set('Authorization', `Bearer ${senderToken}`)
+        .send({ recipientWallet: recipient.address, token: 'USDC', amount: 10, duration: 3600 })
+      expect(created.status).toBe(200)
+      const id = created.body.stream.id
+      const route = `/api/payments/streams/${id}/dispute`
+      const open = () => request(app).post(route).set('Authorization', `Bearer ${senderToken}`)
+        .send({ reason: 'failed persistence test' })
+      const resolve = () => request(app).post(`${route}/resolve`).set('Authorization', `Bearer ${adminToken}`)
+        .send({ resolution: 'reviewed', outcome: 'upheld' })
+      if (transition === 'resolution') expect((await open()).status).toBe(200)
+      const before = JSON.parse(await fs.readFile(config.state.filePath, 'utf8'))
+      const originalOpen = fs.open.bind(fs)
+      if (failurePoint === 'before rename') {
+        failureSpy = vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('injected rename failure'))
+      } else {
+        failureSpy = vi.spyOn(fs, 'open').mockImplementation(async (file, ...args) => {
+          const handle = await originalOpen(file, ...args)
+          if (file !== dir) return handle
+          return {
+            sync: async () => { throw new Error('injected directory sync failure') },
+            close: () => handle.close()
+          }
+        })
+      }
+      const failed = await (transition === 'creation' ? open() : resolve())
+      expect(failed.status).toBe(500)
+      expect(failed.body.success).not.toBe(true)
+      failureSpy.mockRestore()
+      failureSpy = null
+
+      const read = await request(app).get(`/api/payments/streams/${id}`)
+        .set('Authorization', `Bearer ${senderToken}`)
+      const expectedStatus = transition === 'creation' ? 'open' : 'upheld'
+      expect(read.body.stream.disputeState.status).toBe(expectedStatus)
+      expect((await (transition === 'creation' ? open() : resolve())).status).toBe(409)
+      const after = JSON.parse(await fs.readFile(config.state.filePath, 'utf8'))
+      const savedStream = (snapshot) => snapshot.paymentStreams.find(([key]) => key === id)[1]
+      if (failurePoint === 'before rename') {
+        expect(savedStream(after).disputeState).toEqual(savedStream(before).disputeState)
+      } else {
+        expect(savedStream(after).disputeState.status).toBe(expectedStatus)
+      }
+      const persist = await request(app).post('/api/ops/state/persist')
+        .set('Authorization', `Bearer ${adminToken}`).send({})
+      expect(persist.status).toBe(200)
+      const retried = JSON.parse(await fs.readFile(config.state.filePath, 'utf8'))
+      expect(savedStream(retried).disputeState).toEqual(read.body.stream.disputeState)
+      expect(retried.trustSignals.filter(([, signal]) =>
+        signal.reason === `Payment stream ${id} disputed: failed persistence test`)).toHaveLength(1)
+    } finally {
+      if (failureSpy) failureSpy.mockRestore()
+      config.state.filePath = previousPath
+      config.auth.adminWallets = previousAdmins
+      await fs.rm(dir, { recursive: true, force: true })
+    }
   })
 
   it('opens a payment dispute and resolves it as admin', async () => {

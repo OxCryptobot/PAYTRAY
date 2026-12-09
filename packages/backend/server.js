@@ -2848,6 +2848,7 @@ app.get('/api/ops/slo', authenticateToken, requireScopes('ops:*'), (req, res) =>
   const latencyP95 = percentile(requestMetrics.latencies, 95)
   const availability = requestMetrics.total === 0 ? 100 : Number((((requestMetrics.total - requestMetrics.errors) / requestMetrics.total) * 100).toFixed(2))
   const operations = computeOperationalBacklogMetrics(queueJobs.values(), webhookDeliveries.values())
+  operations.snapshot = snapshotWriter.status()
 
   res.json({
     success: true,
@@ -2888,6 +2889,7 @@ app.get('/metrics', authenticateToken, requireScopes('ops:*'), (req, res) => {
   const ranking = learner.status()
   const risk = riskLearner.status()
   const operations = computeOperationalBacklogMetrics(queueJobs.values(), webhookDeliveries.values())
+  const snapshot = snapshotWriter.status()
   const lines = [
     ['paytray_http_requests_total', requestMetrics.total],
     ['paytray_http_errors_total', requestMetrics.errors],
@@ -2897,6 +2899,10 @@ app.get('/metrics', authenticateToken, requireScopes('ops:*'), (req, res) => {
     ['paytray_webhook_producer_pending', operations.webhooks.producerPending],
     ['paytray_webhook_unknown_status', operations.webhooks.unknown],
     ['paytray_queue_unknown_status', operations.queue.unknown],
+    ['paytray_snapshot_write_failures_total', snapshot.failures],
+    ['paytray_snapshot_last_write_success', snapshot.lastWriteSucceeded === null ? -1 : Number(snapshot.lastWriteSucceeded)],
+    ['paytray_snapshot_dirty', Number(snapshot.dirty)],
+    ['paytray_snapshot_writing', Number(snapshot.writing)],
     ['paytray_ranking_model_version', ranking.version],
     ['paytray_ranking_samples', ranking.samples],
     ['paytray_ranking_live_loss', ranking.liveLoss ?? 0],
@@ -3300,7 +3306,7 @@ app.post('/api/ops/ledger/reconcile', authenticateToken, requireScopes('admin:*'
 
 // ── Payment Disputes ─────────────────────────────────────────────────────────
 
-app.post('/api/payments/streams/:streamId/dispute', authenticateToken, (req, res, next) => {
+app.post('/api/payments/streams/:streamId/dispute', authenticateToken, async (req, res, next) => {
   try {
     const stream = paymentStreams.get(req.params.streamId)
     if (!stream) {
@@ -3345,13 +3351,14 @@ app.post('/api/payments/streams/:streamId/dispute', authenticateToken, (req, res
     })
 
     markStateDirty()
+    await flushStateSnapshot()
     res.json({ success: true, stream, disputeState: stream.disputeState })
   } catch (error) {
     next(error)
   }
 })
 
-app.post('/api/payments/streams/:streamId/dispute/resolve', authenticateToken, requireScopes('admin:*'), (req, res, next) => {
+app.post('/api/payments/streams/:streamId/dispute/resolve', authenticateToken, requireScopes('admin:*'), async (req, res, next) => {
   try {
     const stream = paymentStreams.get(req.params.streamId)
     if (!stream) {
@@ -3376,6 +3383,7 @@ app.post('/api/payments/streams/:streamId/dispute/resolve', authenticateToken, r
     stream.disputeState.resolution = resolution
     stream.disputeState.resolvedAt = nowIso()
     markStateDirty()
+    await flushStateSnapshot()
     res.json({ success: true, stream, disputeState: stream.disputeState })
   } catch (error) {
     next(error)

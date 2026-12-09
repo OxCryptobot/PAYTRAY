@@ -71,14 +71,14 @@ export const config = {
   },
   state: {
     filePath: process.env.STATE_FILE_PATH || '.data/runtime-state.json',
-    flushIntervalMs: Number.parseInt(process.env.STATE_FLUSH_INTERVAL_MS || '5000', 10),
+    flushIntervalMs: positiveIntegerEnv('STATE_FLUSH_INTERVAL_MS', 5000),
     requireExisting: process.env.STATE_REQUIRE_EXISTING === 'true',
     exclusiveLock: process.env.STATE_EXCLUSIVE_LOCK === 'true',
     requireV2: process.env.STATE_REQUIRE_SNAPSHOT_V2 === 'true',
     validateRecordIds: process.env.STATE_VALIDATE_RECORD_IDS === 'true'
   },
   webhooks: {
-    timeoutMs: Number.parseInt(process.env.WEBHOOK_TIMEOUT_MS || '2500', 10),
+    timeoutMs: positiveIntegerEnv('WEBHOOK_TIMEOUT_MS', 2500),
     maxAttempts: Number.parseInt(process.env.WEBHOOK_MAX_ATTEMPTS || '3', 10),
     maxFanoutPerEvent: /^\d+$/.test(process.env.WEBHOOK_MAX_FANOUT_PER_EVENT ?? '100')
       ? Number(process.env.WEBHOOK_MAX_FANOUT_PER_EVENT ?? '100')
@@ -110,7 +110,9 @@ export function validateConfig() {
     ['AUTH_LOGIN_ATTEMPT_LIMIT', config.auth.loginAttemptLimit, Number.MAX_SAFE_INTEGER],
     ['WALLET_VERIFY_ATTEMPT_LIMIT', config.auth.walletVerifyAttemptLimit, Number.MAX_SAFE_INTEGER],
     ['AUTH_CHALLENGE_TTL_SECONDS', config.auth.challengeTTLSeconds, 2147483],
-    ['WALLET_VERIFY_CHALLENGE_TTL_SECONDS', config.auth.walletVerifyChallengeTTLSeconds, 2147483]
+    ['WALLET_VERIFY_CHALLENGE_TTL_SECONDS', config.auth.walletVerifyChallengeTTLSeconds, 2147483],
+    ['STATE_FLUSH_INTERVAL_MS', config.state.flushIntervalMs, 2147483647],
+    ['WEBHOOK_TIMEOUT_MS', config.webhooks.timeoutMs, 2147483647]
   ]) {
     if (!Number.isSafeInteger(value) || value < 1 || value > max) {
       errors.push(`${name} must be an integer between 1 and ${max}`)
@@ -140,6 +142,11 @@ export function validateConfig() {
   if (process.env.STATE_EXCLUSIVE_LOCK !== undefined &&
       !['true', 'false'].includes(process.env.STATE_EXCLUSIVE_LOCK)) {
     errors.push('STATE_EXCLUSIVE_LOCK must be true or false')
+  }
+
+  if (process.env.CHAIN_REQUIRE_VERIFICATION !== undefined &&
+      !['true', 'false'].includes(process.env.CHAIN_REQUIRE_VERIFICATION)) {
+    errors.push('CHAIN_REQUIRE_VERIFICATION must be true or false')
   }
 
   for (const name of ['STATE_REQUIRE_SNAPSHOT_V2', 'STATE_VALIDATE_RECORD_IDS']) {

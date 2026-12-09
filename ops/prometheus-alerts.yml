@@ -4,6 +4,8 @@
 # Aggregations below combine all selected instances, potentially including separate deployments.
 # paytray_http_requests_total, paytray_http_errors_total and paytray_snapshot_write_failures_total are process counters.
 # The remaining exported paytray_* values used below are instantaneous gauges.
+# The 5m failure alert requires at least two samples, and cannot detect events lost
+# to restarts or gaps between scrapes; tune the window to the scrape interval.
 groups:
   - name: paytray-backend
     rules:
@@ -26,6 +28,10 @@ groups:
         expr: paytray_snapshot_last_write_success == 0
         labels: { severity: page }
         annotations: { summary: "Last snapshot write failed; investigate uncertain state and disk outcome" }
+      - alert: PayTraySnapshotWriteFailureObserved
+        expr: increase(paytray_snapshot_write_failures_total[5m]) > 0
+        labels: { severity: page }
+        annotations: { summary: "Snapshot write failure observed in the last 5 minutes; investigate uncertain state and disk outcome" }
       - alert: PayTraySnapshotWriteStuck
         expr: paytray_snapshot_writing == 1
         for: 5m

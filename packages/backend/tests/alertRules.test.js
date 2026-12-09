@@ -34,6 +34,7 @@ describe('prometheus alert rules', () => {
       'sum(paytray_webhook_producer_pending) > 0'
     )
     expect(expressionByAlert.PayTraySnapshotWriteFailed).toBe('paytray_snapshot_last_write_success == 0')
+    expect(expressionByAlert.PayTraySnapshotWriteFailureObserved).toBe('increase(paytray_snapshot_write_failures_total[5m]) > 0')
     expect(expressionByAlert.PayTraySnapshotWriteStuck).toBe('paytray_snapshot_writing == 1')
     expect(expressionByAlert.PayTraySnapshotDirtyStuck).toBe('paytray_snapshot_dirty == 1')
   })

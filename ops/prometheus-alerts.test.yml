@@ -14,6 +14,7 @@ tests:
       - { eval_time: 40m, alertname: PayTrayUnknownStatuses, exp_alerts: [] }
       - { eval_time: 40m, alertname: PayTrayRetryableBacklog, exp_alerts: [] }
       - { eval_time: 40m, alertname: PayTraySnapshotWriteFailed, exp_alerts: [] }
+      - { eval_time: 40m, alertname: PayTraySnapshotWriteFailureObserved, exp_alerts: [] }
       - { eval_time: 40m, alertname: PayTraySnapshotWriteStuck, exp_alerts: [] }
       - { eval_time: 40m, alertname: PayTraySnapshotDirtyStuck, exp_alerts: [] }
 
@@ -32,6 +33,63 @@ tests:
           - exp_labels: { instance: a, severity: page }
             exp_annotations: { summary: "Last snapshot write failed; investigate uncertain state and disk outcome" }
       - { eval_time: 3m, alertname: PayTraySnapshotWriteFailed, exp_alerts: [] }
+
+  - name: recovered failure is observed per instance and expires
+    interval: 1m
+    input_series:
+      - series: 'paytray_snapshot_write_failures_total{instance="a"}'
+        values: '0 1 1 1 1 1 1+0x5'
+      - series: 'paytray_snapshot_last_write_success{instance="a"}'
+        values: '1+0x11'
+      - series: 'paytray_snapshot_write_failures_total{instance="b"}'
+        values: '0+0x11'
+    alert_rule_test:
+      - { eval_time: 0m, alertname: PayTraySnapshotWriteFailureObserved, exp_alerts: [] }
+      - eval_time: 1m
+        alertname: PayTraySnapshotWriteFailureObserved
+        exp_alerts:
+          - exp_labels: { instance: a, severity: page }
+            exp_annotations: { summary: "Snapshot write failure observed in the last 5 minutes; investigate uncertain state and disk outcome" }
+      - { eval_time: 1m, alertname: PayTraySnapshotWriteFailed, exp_alerts: [] }
+      - { eval_time: 6m, alertname: PayTraySnapshotWriteFailureObserved, exp_alerts: [] }
+
+  - name: snapshot failure counter reset and subsequent failure
+    interval: 1m
+    input_series:
+      - series: 'paytray_snapshot_write_failures_total{instance="a"}'
+        values: '3 3 0 0 1 1 1 1 1 1 1'
+      - series: 'paytray_snapshot_write_failures_total{instance="b"}'
+        values: '3 3 0 0 0 0 0 0 0 0 0'
+    alert_rule_test:
+      - { eval_time: 2m, alertname: PayTraySnapshotWriteFailureObserved, exp_alerts: [] }
+      - eval_time: 4m
+        alertname: PayTraySnapshotWriteFailureObserved
+        exp_alerts:
+          - exp_labels: { instance: a, severity: page }
+            exp_annotations: { summary: "Snapshot write failure observed in the last 5 minutes; investigate uncertain state and disk outcome" }
+      - { eval_time: 9m, alertname: PayTraySnapshotWriteFailureObserved, exp_alerts: [] }
+
+  - name: nonzero counter after observed reset
+    interval: 1m
+    input_series:
+      - series: 'paytray_snapshot_write_failures_total{instance="a"}'
+        values: '3 3 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: PayTraySnapshotWriteFailureObserved
+        exp_alerts:
+          - exp_labels: { instance: a, severity: page }
+            exp_annotations: { summary: "Snapshot write failure observed in the last 5 minutes; investigate uncertain state and disk outcome" }
+      - { eval_time: 7m, alertname: PayTraySnapshotWriteFailureObserved, exp_alerts: [] }
+
+  - name: failure before first counter sample cannot be inferred
+    interval: 1m
+    input_series:
+      - series: 'paytray_snapshot_write_failures_total{instance="a"}'
+        values: '1+0x6'
+    alert_rule_test:
+      - { eval_time: 0m, alertname: PayTraySnapshotWriteFailureObserved, exp_alerts: [] }
+      - { eval_time: 3m, alertname: PayTraySnapshotWriteFailureObserved, exp_alerts: [] }
 
   - name: snapshot stuck hold durations and recovery
     interval: 1m

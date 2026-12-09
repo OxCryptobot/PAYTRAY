@@ -3028,10 +3028,20 @@ app.post('/api/ops/queue/process', authenticateToken, requireScopes('ops:*'), as
   }
 })
 
-app.get('/api/ops/queue/jobs', authenticateToken, requireScopes('ops:*'), (req, res) => {
-  const isAdmin = hasScope(safeArray(req.scopes), 'admin:*')
-  const jobs = Array.from(queueJobs.values()).filter((job) => canManageQueueJob(job, req.walletAddress, isAdmin))
-  res.json({ success: true, count: jobs.length, jobs })
+app.get('/api/ops/queue/jobs', authenticateToken, requireScopes('ops:*'), (req, res, next) => {
+  try {
+    const isAdmin = hasScope(safeArray(req.scopes), 'admin:*')
+    const eligible = (job) => canManageQueueJob(job, req.walletAddress, isAdmin)
+    const options = parseListPage(req.query, 'job')
+    if (options) {
+      const page = selectNumericPage(queueJobs, 'queue jobs', { ...options, eligible })
+      return res.json({ success: true, count: page.records.length, jobs: page.records, nextCursor: page.nextCursor })
+    }
+    const jobs = Array.from(queueJobs.values()).filter(eligible)
+    return res.json({ success: true, count: jobs.length, jobs })
+  } catch (error) {
+    return next(error)
+  }
 })
 
 app.post('/api/ops/queue/jobs/:jobId/retry', authenticateToken, requireScopes('ops:*'), async (req, res, next) => {
@@ -3080,6 +3090,18 @@ function parseBatchRequest(body, kind) {
     throw new ValidationError(`cursor must be a positive ${kind} ID string`)
   }
   return { limit, afterId: cursor == null ? 0 : Number(cursor) }
+}
+
+function parseListPage(query, kind) {
+  if (query.limit === undefined && query.cursor === undefined) return null
+  let limit
+  if (query.limit !== undefined) {
+    if (typeof query.limit !== 'string' || !/^[1-9]\d*$/.test(query.limit)) {
+      throw new ValidationError('limit must be an integer between 1 and 100')
+    }
+    limit = Number(query.limit)
+  }
+  return parseBatchRequest({ limit, cursor: query.cursor }, kind)
 }
 
 app.post('/api/ops/reconciliation/run', authenticateToken, requireScopes('ops:*'), async (req, res, next) => {
@@ -3260,14 +3282,20 @@ app.post('/api/ops/webhooks/deliveries/:deliveryId/retry', authenticateToken, re
   }
 })
 
-app.get('/api/ops/webhooks/deliveries', authenticateToken, requireScopes('ops:*'), (req, res) => {
-  const isAdmin = hasScope(safeArray(req.scopes), 'admin:*')
-  const deliveries = Array.from(webhookDeliveries.values()).filter((delivery) => {
-    if (isAdmin) return true
-    return getDeliveryOwnerWallet(delivery) === req.walletAddress
-  })
-
-  res.json({ success: true, count: deliveries.length, deliveries })
+app.get('/api/ops/webhooks/deliveries', authenticateToken, requireScopes('ops:*'), (req, res, next) => {
+  try {
+    const isAdmin = hasScope(safeArray(req.scopes), 'admin:*')
+    const eligible = (delivery) => isAdmin || getDeliveryOwnerWallet(delivery) === req.walletAddress
+    const options = parseListPage(req.query, 'delivery')
+    if (options) {
+      const page = selectNumericPage(webhookDeliveries, 'webhook deliveries', { ...options, eligible })
+      return res.json({ success: true, count: page.records.length, deliveries: page.records, nextCursor: page.nextCursor })
+    }
+    const deliveries = Array.from(webhookDeliveries.values()).filter(eligible)
+    return res.json({ success: true, count: deliveries.length, deliveries })
+  } catch (error) {
+    return next(error)
+  }
 })
 
 app.post('/api/ops/state/persist', authenticateToken, requireScopes('ops:*'), async (req, res, next) => {
@@ -3279,10 +3307,20 @@ app.post('/api/ops/state/persist', authenticateToken, requireScopes('ops:*'), as
   }
 })
 
-app.get('/api/extensions/hooks', authenticateToken, requireScopes('extensions:*'), (req, res) => {
-  const hooks = Array.from(extensionHooks.values()).filter((hook) => !hook.deletedAt &&
-    typeof hook.ownerWallet === 'string' && hook.ownerWallet.toLowerCase() === req.walletAddress.toLowerCase())
-  res.json({ success: true, count: hooks.length, hooks })
+app.get('/api/extensions/hooks', authenticateToken, requireScopes('extensions:*'), (req, res, next) => {
+  try {
+    const eligible = (hook) => !hook.deletedAt && typeof hook.ownerWallet === 'string' &&
+      hook.ownerWallet.toLowerCase() === req.walletAddress.toLowerCase()
+    const options = parseListPage(req.query, 'hook')
+    if (options) {
+      const page = selectNumericPage(extensionHooks, 'extension hooks', { ...options, eligible })
+      return res.json({ success: true, count: page.records.length, hooks: page.records, nextCursor: page.nextCursor })
+    }
+    const hooks = Array.from(extensionHooks.values()).filter(eligible)
+    return res.json({ success: true, count: hooks.length, hooks })
+  } catch (error) {
+    return next(error)
+  }
 })
 
 app.delete('/api/extensions/hooks/:hookId', authenticateToken, requireScopes('extensions:*'), async (req, res, next) => {

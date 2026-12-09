@@ -22,6 +22,8 @@ describe('snapshot persistence diagnostics', () => {
       })
       expect(login.status).toBe(200)
       const authorization = `Bearer ${login.body.tokens.accessToken}`
+      const baseline = await request(app).get('/metrics').set('Authorization', authorization)
+      expect(baseline.text).toContain('paytray_snapshot_write_failures_total 0\n')
       const fail = vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('private disk failure'))
       try {
         const hook = await request(app).post('/api/extensions/hooks').set('Authorization', authorization)
@@ -44,6 +46,19 @@ describe('snapshot persistence diagnostics', () => {
       expect(recovered.text).toContain('paytray_snapshot_write_failures_total 1\n')
       expect(recovered.text).toContain('paytray_snapshot_last_write_success 1\n')
       expect(recovered.text).toContain('paytray_snapshot_dirty 0\n')
+
+      const failBetweenScrapes = vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('private disk failure'))
+      try {
+        const hook = await request(app).post('/api/extensions/hooks').set('Authorization', authorization)
+          .send({ event: 'snapshot.metrics.second', callbackUrl: 'https://example.com/hook' })
+        expect(hook.status).toBe(500)
+      } finally {
+        failBetweenScrapes.mockRestore()
+      }
+      expect((await request(app).post('/api/ops/state/persist').set('Authorization', authorization).send({})).status).toBe(200)
+      const nextScrape = await request(app).get('/metrics').set('Authorization', authorization)
+      expect(nextScrape.text).toContain('paytray_snapshot_write_failures_total 2\n')
+      expect(nextScrape.text).toContain('paytray_snapshot_last_write_success 1\n')
     } finally {
       config.state.filePath = oldPath
       await fs.rm(dir, { recursive: true, force: true })

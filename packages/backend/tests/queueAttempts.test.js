@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { newQueueMaxAttempts, validateQueueAttempts } from '../lib/queueAttempts.js'
+import {
+  newQueueMaxAttempts,
+  validateQueueAttemptAvailable,
+  validateQueueAttempts
+} from '../lib/queueAttempts.js'
 
 describe('queue attempt validation', () => {
   it('accepts only positive safe integer attempt limits and defaults only omitted values', () => {
@@ -18,5 +22,13 @@ describe('queue attempt validation', () => {
       { attempts: 0, maxAttempts: null }, { attempts: 0, maxAttempts: 0 },
       { attempts: 0, maxAttempts: '3' }, { attempts: 0, maxAttempts: 1.5 }
     ]) expect(() => validateQueueAttempts(job)).toThrow('Queue job attempts require reconciliation')
+  })
+
+  it('does not automatically process an already exhausted job while allowing explicit retry validation', () => {
+    const exhausted = { attempts: 1, maxAttempts: 1 }
+    expect(() => validateQueueAttempts(exhausted)).not.toThrow()
+    expect(() => validateQueueAttemptAvailable(exhausted))
+      .toThrow('Queue job attempts require reconciliation')
+    expect(() => validateQueueAttemptAvailable({ attempts: 0, maxAttempts: 1 })).not.toThrow()
   })
 })

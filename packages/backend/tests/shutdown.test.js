@@ -52,6 +52,47 @@ async function startBackend(statePath, extraEnv = {}) {
 }
 
 describe('server shutdown persistence', () => {
+  it('refuses exhausted legacy queue jobs until an explicit retry resets their attempt cycle', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'paytray-queue-exhausted-'))
+    let server
+    try {
+      const statePath = path.join(dir, 'state.json')
+      const owner = Wallet.createRandom()
+      const wallet = owner.address.toLowerCase()
+      const jobs = [
+        ['1', { id: '1', ownerWallet: wallet, type: 'unknown', status: 'pending', attempts: 0, maxAttempts: 1 }],
+        ['2', { id: '2', ownerWallet: wallet, type: 'unknown', status: 'failed', attempts: 1, maxAttempts: 1 }]
+      ]
+      await fs.writeFile(statePath, JSON.stringify({ version: 1, queueJobs: jobs }))
+      server = await startBackend(statePath)
+      const post = (route, body, token) => fetch(`${server.url}${route}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify(body)
+      })
+      const challenge = (await (await post('/api/auth/challenge', { wallet: owner.address })).json()).challenge
+      const login = await post('/api/auth/login', {
+        wallet: owner.address, challengeId: challenge.id, message: challenge.message,
+        signature: await owner.signMessage(challenge.message)
+      })
+      expect(login.status).toBe(200)
+      const token = (await login.json()).tokens.accessToken
+      expect((await post('/api/ops/queue/process', { limit: 2 }, token)).status).toBe(503)
+      const list = await fetch(`${server.url}/api/ops/queue/jobs`, { headers: { authorization: `Bearer ${token}` } })
+      expect((await list.json()).jobs).toMatchObject(jobs.map(([, job]) => job))
+      expect((await post('/api/ops/queue/jobs/2/retry', {}, token)).status).toBe(200)
+      const processed = await post('/api/ops/queue/process', { limit: 2 }, token)
+      expect(processed.status).toBe(200)
+      expect((await processed.json()).results.map((item) => item.status)).toEqual(['dead', 'dead'])
+    } finally {
+      if (server && server.child.exitCode === null && server.child.signalCode === null) {
+        server.child.kill('SIGTERM')
+        await server.exited
+      }
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  }, 15000)
+
   it('refuses an entire queue processing page containing malformed legacy attempts', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'paytray-queue-legacy-'))
     let server

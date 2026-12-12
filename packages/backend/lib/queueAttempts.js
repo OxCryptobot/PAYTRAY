@@ -15,3 +15,10 @@ export function validateQueueAttempts(job) {
     throw new AppError('Queue job attempts require reconciliation', 503)
   }
 }
+
+export function validateQueueAttemptAvailable(job) {
+  validateQueueAttempts(job)
+  if (job.attempts >= job.maxAttempts) {
+    throw new AppError('Queue job attempts require reconciliation', 503)
+  }
+}

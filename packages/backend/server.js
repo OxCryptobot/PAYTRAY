@@ -20,6 +20,7 @@ import {
 } from './lib/errors.js'
 import { getLogger, requestLogger, errorLogger } from './lib/logger.js'
 import { loadStateSnapshot, saveStateSnapshot, SnapshotWriter, SNAPSHOT_VERSION } from './lib/stateStore.js'
+import { createScheduledFlush } from './lib/scheduledFlush.js'
 import { acquireStateLock } from './lib/stateLock.js'
 import { AuditJournal } from './lib/auditJournal.js'
 import { ChallengeStore } from './lib/challengeStore.js'
@@ -36,7 +37,7 @@ import { createWebhookDispatcher, createWebhookNetworkPolicy, isAllowedWebhookLi
 import { calculateStreamedAmount, hasUnknownCancellationTime, hasValidWithdrawn } from './lib/streamAccrual.js'
 import { inspectStream } from './lib/reconciliation.js'
 import { computeOperationalBacklogMetrics } from './lib/operationalMetrics.js'
-import { newQueueMaxAttempts, validateQueueAttempts } from './lib/queueAttempts.js'
+import { newQueueMaxAttempts, validateQueueAttempts, validateQueueAttemptAvailable } from './lib/queueAttempts.js'
 import { assessEtherOperations } from './lib/etherAssessment.js'
 import { recordOutcomeAssertion, summarizeOutcomeAssertions } from './lib/outcomeAssertions.js'
 import { JsonRpcProvider } from 'ethers'
@@ -3042,7 +3043,7 @@ app.post('/api/ops/queue/process', authenticateToken, requireScopes('ops:*'), as
       eligible: (job) => ['pending', 'failed'].includes(job.status) && canManageQueueJob(job, req.walletAddress, isAdmin)
     })
 
-    for (const job of page.records) validateQueueAttempts(job)
+    for (const job of page.records) validateQueueAttemptAvailable(job)
     for (const job of page.records) {
 
       job.attempts += 1
@@ -3795,11 +3796,11 @@ export async function startServer() {
     }
 
     if (!stateFlushTimer) {
-      stateFlushTimer = setInterval(() => {
-        flushStateSnapshot(false).catch((error) => {
-          logger.error('State snapshot flush failed', error)
-        })
-      }, config.state.flushIntervalMs)
+      const scheduledFlush = createScheduledFlush(
+        () => flushStateSnapshot(false),
+        (error) => logger.error('State snapshot flush failed', error)
+      )
+      stateFlushTimer = setInterval(scheduledFlush, config.state.flushIntervalMs)
     }
 
     await new Promise((resolve, reject) => {

@@ -4,7 +4,7 @@ import { assessEtherOperations } from '../lib/etherAssessment.js'
 function baseline() {
   return {
     snapshot: { dirty: false, writing: false, lastWriteSucceeded: true, failures: 0 },
-    queue: { unknown: 0, pending: 0, processing: 0, failed: 0, dead: 0, manualReview: 0 },
+    queue: { unknown: 0, pending: 0, processing: 0, failed: 0, dead: 0, manualReview: 0, invalidAttempts: 0, exhaustedAttempts: 0 },
     webhooks: { unknown: 0, pending: 0, processing: 0, failed: 0, dead: 0, producerPending: 0 }
   }
 }
@@ -21,19 +21,19 @@ describe('assessEtherOperations', () => {
       'SNAPSHOT_CLEAN', 'SNAPSHOT_NOT_WRITING', 'SNAPSHOT_LAST_WRITE_SUCCEEDED',
       'SNAPSHOT_FAILURES_ZERO', 'QUEUE_UNKNOWN_ZERO', 'QUEUE_PENDING_ZERO',
       'QUEUE_PROCESSING_ZERO', 'QUEUE_FAILED_ZERO', 'QUEUE_DEAD_ZERO',
-      'QUEUE_MANUAL_REVIEW_ZERO', 'WEBHOOK_UNKNOWN_ZERO', 'WEBHOOK_PENDING_ZERO',
+      'QUEUE_MANUAL_REVIEW_ZERO', 'QUEUE_INVALID_ATTEMPTS_ZERO', 'QUEUE_EXHAUSTED_ATTEMPTS_ZERO', 'WEBHOOK_UNKNOWN_ZERO', 'WEBHOOK_PENDING_ZERO',
       'WEBHOOK_PROCESSING_ZERO', 'WEBHOOK_FAILED_ZERO', 'WEBHOOK_DEAD_ZERO',
       'WEBHOOK_PRODUCER_PENDING_ZERO'
     ])
     expect(result.observations.map(({ value }) => value)).toEqual([
-      false, false, true, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+      false, false, true, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
     ])
   })
 
   it('reports current signals separately from cumulative failure history', () => {
     const input = baseline()
     Object.assign(input.snapshot, { dirty: true, writing: true, failures: 1 })
-    Object.assign(input.queue, { unknown: 1, pending: 2, processing: 3, failed: 4, dead: 5, manualReview: 6 })
+    Object.assign(input.queue, { unknown: 1, pending: 2, processing: 3, failed: 4, dead: 5, manualReview: 6, invalidAttempts: 7, exhaustedAttempts: 8 })
     Object.assign(input.webhooks, {
       unknown: 1, pending: 2, processing: 3, failed: 4, dead: 5, producerPending: 1
     })
@@ -43,7 +43,7 @@ describe('assessEtherOperations', () => {
       'SNAPSHOT_DIRTY', 'SNAPSHOT_WRITING', 'SNAPSHOT_LAST_WRITE_SUCCEEDED',
       'SNAPSHOT_FAILURES_OBSERVED', 'QUEUE_UNKNOWN_PRESENT', 'QUEUE_PENDING_PRESENT',
       'QUEUE_PROCESSING_PRESENT', 'QUEUE_FAILED_PRESENT', 'QUEUE_DEAD_PRESENT',
-      'QUEUE_MANUAL_REVIEW_PRESENT', 'WEBHOOK_UNKNOWN_PRESENT', 'WEBHOOK_PENDING_PRESENT',
+      'QUEUE_MANUAL_REVIEW_PRESENT', 'QUEUE_INVALID_ATTEMPTS_PRESENT', 'QUEUE_EXHAUSTED_ATTEMPTS_PRESENT', 'WEBHOOK_UNKNOWN_PRESENT', 'WEBHOOK_PENDING_PRESENT',
       'WEBHOOK_PROCESSING_PRESENT', 'WEBHOOK_FAILED_PRESENT', 'WEBHOOK_DEAD_PRESENT',
       'WEBHOOK_PRODUCER_PENDING_PRESENT'
     ])
@@ -55,11 +55,13 @@ describe('assessEtherOperations', () => {
     expect(result.observations[7]).toMatchObject({ severity: 'warning', value: 4 })
     expect(result.observations[8]).toMatchObject({ severity: 'warning', value: 5 })
     expect(result.observations[9]).toMatchObject({ severity: 'warning', value: 6 })
-    expect(result.observations[11]).toMatchObject({ severity: 'info', value: 2 })
-    expect(result.observations[12]).toMatchObject({ severity: 'info', value: 3 })
-    expect(result.observations[13]).toMatchObject({ severity: 'warning', value: 4 })
-    expect(result.observations[14]).toMatchObject({ severity: 'warning', value: 5 })
-    expect(result.observations[15].guidance).toContain('does not establish a stall')
+    expect(result.observations[10]).toMatchObject({ severity: 'warning', value: 7 })
+    expect(result.observations[11]).toMatchObject({ severity: 'warning', value: 8 })
+    expect(result.observations[13]).toMatchObject({ severity: 'info', value: 2 })
+    expect(result.observations[14]).toMatchObject({ severity: 'info', value: 3 })
+    expect(result.observations[15]).toMatchObject({ severity: 'warning', value: 4 })
+    expect(result.observations[16]).toMatchObject({ severity: 'warning', value: 5 })
+    expect(result.observations[17].guidance).toContain('does not establish a stall')
   })
 
   it('warns on a failed last write even when the cumulative counter is zero', () => {
@@ -74,7 +76,7 @@ describe('assessEtherOperations', () => {
   it('represents unavailable evidence explicitly, including an unknown last write', () => {
     const result = assessEtherOperations({
       snapshot: { dirty: null, writing: null, lastWriteSucceeded: null, failures: null },
-      queue: { unknown: null, pending: null, processing: null, failed: null, dead: null, manualReview: null },
+      queue: { unknown: null, pending: null, processing: null, failed: null, dead: null, manualReview: null, invalidAttempts: null, exhaustedAttempts: null },
       webhooks: {
         unknown: null, pending: null, processing: null, failed: null, dead: null, producerPending: null
       }
@@ -85,7 +87,7 @@ describe('assessEtherOperations', () => {
       'SNAPSHOT_DIRTY_UNKNOWN', 'SNAPSHOT_WRITING_UNKNOWN', 'SNAPSHOT_LAST_WRITE_UNKNOWN',
       'SNAPSHOT_FAILURES_UNKNOWN', 'QUEUE_UNKNOWN_UNAVAILABLE', 'QUEUE_PENDING_UNKNOWN',
       'QUEUE_PROCESSING_UNKNOWN', 'QUEUE_FAILED_UNKNOWN', 'QUEUE_DEAD_UNKNOWN',
-      'QUEUE_MANUAL_REVIEW_UNKNOWN', 'WEBHOOK_UNKNOWN_UNAVAILABLE', 'WEBHOOK_PENDING_UNKNOWN',
+      'QUEUE_MANUAL_REVIEW_UNKNOWN', 'QUEUE_INVALID_ATTEMPTS_UNKNOWN', 'QUEUE_EXHAUSTED_ATTEMPTS_UNKNOWN', 'WEBHOOK_UNKNOWN_UNAVAILABLE', 'WEBHOOK_PENDING_UNKNOWN',
       'WEBHOOK_PROCESSING_UNKNOWN', 'WEBHOOK_FAILED_UNKNOWN', 'WEBHOOK_DEAD_UNKNOWN',
       'WEBHOOK_PRODUCER_PENDING_UNKNOWN'
     ])
@@ -118,7 +120,7 @@ describe('assessEtherOperations', () => {
     }
     for (const [group, key] of [
       ['snapshot', 'failures'],
-      ...['unknown', 'pending', 'processing', 'failed', 'dead', 'manualReview'].map((key) => ['queue', key]),
+      ...['unknown', 'pending', 'processing', 'failed', 'dead', 'manualReview', 'invalidAttempts', 'exhaustedAttempts'].map((key) => ['queue', key]),
       ...['unknown', 'pending', 'processing', 'failed', 'dead', 'producerPending'].map((key) => ['webhooks', key])
     ]) {
       for (const invalid of [-1, 0.1, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, '1', true, undefined]) {
@@ -153,7 +155,7 @@ describe('assessEtherOperations', () => {
     expect(assessEtherOperations(input)).toEqual(first)
     expect(input).toEqual(before)
     expect(Object.keys(first)).toEqual(['severity', 'evidenceComplete', 'disclaimer', 'observations'])
-    expect(first.observations).toHaveLength(16)
+    expect(first.observations).toHaveLength(18)
     for (const observation of first.observations) {
       expect(Object.keys(observation)).toEqual(['code', 'severity', 'value', 'observation', 'guidance'])
       expect(observation.code).toMatch(/^[A-Z_]+$/)

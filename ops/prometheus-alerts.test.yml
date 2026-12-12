@@ -12,6 +12,8 @@ tests:
       - { eval_time: 40m, alertname: PayTrayHighLatencyP95, exp_alerts: [] }
       - { eval_time: 40m, alertname: PayTrayWebhookProducerStuck, exp_alerts: [] }
       - { eval_time: 40m, alertname: PayTrayUnknownStatuses, exp_alerts: [] }
+      - { eval_time: 40m, alertname: PayTrayQueueInvalidAttempts, exp_alerts: [] }
+      - { eval_time: 40m, alertname: PayTrayQueueExhaustedAttempts, exp_alerts: [] }
       - { eval_time: 40m, alertname: PayTrayRetryableBacklog, exp_alerts: [] }
       - { eval_time: 40m, alertname: PayTraySnapshotWriteFailed, exp_alerts: [] }
       - { eval_time: 40m, alertname: PayTraySnapshotWriteFailureObserved, exp_alerts: [] }
@@ -253,6 +255,31 @@ tests:
         values: '0+0x10'
     alert_rule_test:
       - { eval_time: 10m, alertname: PayTrayUnknownStatuses, exp_alerts: [] }
+
+  - name: queue attempt alerts hold and recover independently per instance
+    interval: 1m
+    input_series:
+      - series: 'paytray_queue_invalid_attempts{instance="a"}'
+        values: '1+0x5 0+0x2'
+      - series: 'paytray_queue_invalid_attempts{instance="b"}'
+        values: '0+0x8'
+      - series: 'paytray_queue_exhausted_attempts{instance="b"}'
+        values: '1+0x5 0+0x2'
+    alert_rule_test:
+      - { eval_time: 4m, alertname: PayTrayQueueInvalidAttempts, exp_alerts: [] }
+      - { eval_time: 4m, alertname: PayTrayQueueExhaustedAttempts, exp_alerts: [] }
+      - eval_time: 5m
+        alertname: PayTrayQueueInvalidAttempts
+        exp_alerts:
+          - exp_labels: { instance: a, severity: page }
+            exp_annotations: { summary: "Pending or failed queue jobs have invalid attempt counters; inspect and reconcile" }
+      - eval_time: 5m
+        alertname: PayTrayQueueExhaustedAttempts
+        exp_alerts:
+          - exp_labels: { instance: b, severity: page }
+            exp_annotations: { summary: "Pending or failed queue jobs have exhausted attempts; inspect before retry or reconciliation" }
+      - { eval_time: 6m, alertname: PayTrayQueueInvalidAttempts, exp_alerts: [] }
+      - { eval_time: 6m, alertname: PayTrayQueueExhaustedAttempts, exp_alerts: [] }
 
   - name: retryable backlog exactly at threshold
     interval: 1m

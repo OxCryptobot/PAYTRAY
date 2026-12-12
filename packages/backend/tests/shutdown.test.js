@@ -51,7 +51,84 @@ async function startBackend(statePath, extraEnv = {}) {
   return { child, exited, url: `http://127.0.0.1:${port}`, getOutput: () => output }
 }
 
+async function expectQueueAttemptDiagnostics(server, token, invalid, exhausted) {
+  const headers = { authorization: `Bearer ${token}` }
+  const slo = await fetch(`${server.url}/api/ops/slo`, { headers })
+  expect(slo.status).toBe(200)
+  expect((await slo.json()).slo.operations.queue).toMatchObject({ invalidAttempts: invalid, exhaustedAttempts: exhausted })
+  const metrics = await fetch(`${server.url}/metrics`, { headers })
+  expect(metrics.status).toBe(200)
+  const text = await metrics.text()
+  expect(text).toContain(`paytray_queue_invalid_attempts ${invalid}\n`)
+  expect(text).toContain(`paytray_queue_exhausted_attempts ${exhausted}\n`)
+  const ether = await fetch(`${server.url}/api/ops/ether/assessment`, { headers })
+  expect(ether.status).toBe(200)
+  expect((await ether.json()).assessment.observations).toEqual(expect.arrayContaining([
+    expect.objectContaining({ code: invalid ? 'QUEUE_INVALID_ATTEMPTS_PRESENT' : 'QUEUE_INVALID_ATTEMPTS_ZERO', value: invalid }),
+    expect.objectContaining({ code: exhausted ? 'QUEUE_EXHAUSTED_ATTEMPTS_PRESENT' : 'QUEUE_EXHAUSTED_ATTEMPTS_ZERO', value: exhausted })
+  ]))
+}
+
 describe('server shutdown persistence', () => {
+  it('only requeues system reconciliation jobs when retry budget remains after manual review', async () => {
+    const dir = path.join(process.cwd(), `.test-queue-reconcile-${randomUUID()}`)
+    await fs.mkdir(dir)
+    let server
+    try {
+      const statePath = path.join(dir, 'state.json')
+      const admin = Wallet.createRandom()
+      const stream = {
+        id: '1', senderWallet: admin.address.toLowerCase(), recipientWallet: Wallet.createRandom().address.toLowerCase(),
+        status: 'active', confirmationState: 'submitted', start_time: 100, stop_time: 200, amount: 10, withdrawn: 11
+      }
+      const availableStream = { ...stream, id: '2' }
+      const invalidStream = { ...stream, id: '3' }
+      const job = (id, attempts) => ({
+        id, ownerWallet: null, type: 'reconcile_stream', payload: { streamId: id },
+        status: 'manual_review', attempts, maxAttempts: 3
+      })
+      await fs.writeFile(statePath, JSON.stringify({
+        version: 1, paymentStreams: [['1', stream], ['2', availableStream], ['3', invalidStream]],
+        queueJobs: [['1', job('1', 3)], ['2', job('2', 2)], ['3', job('3', null)]]
+      }))
+      server = await startBackend(statePath, { ADMIN_WALLETS: admin.address })
+      const post = (route, body, token) => fetch(`${server.url}${route}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify(body)
+      })
+      const challenge = (await (await post('/api/auth/challenge', { wallet: admin.address })).json()).challenge
+      const login = await post('/api/auth/login', {
+        wallet: admin.address, challengeId: challenge.id, message: challenge.message,
+        signature: await admin.signMessage(challenge.message)
+      })
+      expect(login.status).toBe(200)
+      const token = (await login.json()).tokens.accessToken
+
+      expect((await post('/api/ops/reconciliation/run', {}, token)).status).toBe(200)
+      const list = await fetch(`${server.url}/api/ops/queue/jobs`, { headers: { authorization: `Bearer ${token}` } })
+      const jobs = (await list.json()).jobs
+      expect(jobs).toMatchObject([
+        { id: '1', status: 'dead', attempts: 3, maxAttempts: 3 },
+        { id: '2', status: 'pending', attempts: 2, maxAttempts: 3 },
+        { id: '3', status: 'manual_review', attempts: null, maxAttempts: 3, lastError: 'invalid_queue_attempts' }
+      ])
+      const processed = await post('/api/ops/queue/process', {}, token)
+      expect(processed.status).toBe(200)
+      expect((await processed.json()).results).toMatchObject([{ id: '2', status: 'dead' }])
+
+      const retry = await post('/api/ops/queue/jobs/1/retry', {}, token)
+      expect(retry.status).toBe(200)
+      expect((await retry.json()).job).toMatchObject({ status: 'pending', attempts: 0 })
+    } finally {
+      if (server && server.child.exitCode === null && server.child.signalCode === null) {
+        server.child.kill('SIGTERM')
+        await server.exited
+      }
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  }, 15000)
+
   it('refuses exhausted legacy queue jobs until an explicit retry resets their attempt cycle', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'paytray-queue-exhausted-'))
     let server
@@ -77,10 +154,12 @@ describe('server shutdown persistence', () => {
       })
       expect(login.status).toBe(200)
       const token = (await login.json()).tokens.accessToken
+      await expectQueueAttemptDiagnostics(server, token, 0, 1)
       expect((await post('/api/ops/queue/process', { limit: 2 }, token)).status).toBe(503)
       const list = await fetch(`${server.url}/api/ops/queue/jobs`, { headers: { authorization: `Bearer ${token}` } })
       expect((await list.json()).jobs).toMatchObject(jobs.map(([, job]) => job))
       expect((await post('/api/ops/queue/jobs/2/retry', {}, token)).status).toBe(200)
+      await expectQueueAttemptDiagnostics(server, token, 0, 0)
       const processed = await post('/api/ops/queue/process', { limit: 2 }, token)
       expect(processed.status).toBe(200)
       expect((await processed.json()).results.map((item) => item.status)).toEqual(['dead', 'dead'])
@@ -118,6 +197,7 @@ describe('server shutdown persistence', () => {
       })
       expect(login.status).toBe(200)
       const token = (await login.json()).tokens.accessToken
+      await expectQueueAttemptDiagnostics(server, token, 1, 0)
       const processed = await post('/api/ops/queue/process', { limit: 2 }, token)
       expect(processed.status).toBe(503)
       expect((await processed.json()).error).toContain('require reconciliation')

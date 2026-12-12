@@ -47,6 +47,16 @@ groups:
         for: 5m
         labels: { severity: page }
         annotations: { summary: "Queue or webhook records have unrecognized statuses; inspect the snapshot" }
+      - alert: PayTrayQueueInvalidAttempts
+        expr: paytray_queue_invalid_attempts > 0
+        for: 5m
+        labels: { severity: page }
+        annotations: { summary: "Pending or failed queue jobs have invalid attempt counters; inspect and reconcile" }
+      - alert: PayTrayQueueExhaustedAttempts
+        expr: paytray_queue_exhausted_attempts > 0
+        for: 5m
+        labels: { severity: page }
+        annotations: { summary: "Pending or failed queue jobs have exhausted attempts; inspect before retry or reconciliation" }
       - alert: PayTrayRetryableBacklog
         expr: ((sum(paytray_retryable_queue_jobs) or vector(0)) + (sum(paytray_retryable_webhook_deliveries) or vector(0))) > 100
         for: 30m

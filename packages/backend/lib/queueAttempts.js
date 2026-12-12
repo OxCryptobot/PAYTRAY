@@ -9,11 +9,15 @@ export function newQueueMaxAttempts(value) {
 }
 
 export function validateQueueAttempts(job) {
-  if (!Number.isSafeInteger(job.attempts) || job.attempts < 0 ||
-      job.attempts >= Number.MAX_SAFE_INTEGER ||
-      !Number.isSafeInteger(job.maxAttempts) || job.maxAttempts < 1) {
+  if (!hasValidQueueAttempts(job)) {
     throw new AppError('Queue job attempts require reconciliation', 503)
   }
+}
+
+export function hasValidQueueAttempts(job) {
+  return Number.isSafeInteger(job?.attempts) && job.attempts >= 0 &&
+    job.attempts < Number.MAX_SAFE_INTEGER &&
+    Number.isSafeInteger(job.maxAttempts) && job.maxAttempts >= 1
 }
 
 export function validateQueueAttemptAvailable(job) {

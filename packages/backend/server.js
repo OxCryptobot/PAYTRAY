@@ -37,7 +37,7 @@ import { createWebhookDispatcher, createWebhookNetworkPolicy, isAllowedWebhookLi
 import { calculateStreamedAmount, hasUnknownCancellationTime, hasValidWithdrawn } from './lib/streamAccrual.js'
 import { inspectStream } from './lib/reconciliation.js'
 import { computeOperationalBacklogMetrics } from './lib/operationalMetrics.js'
-import { newQueueMaxAttempts, validateQueueAttempts, validateQueueAttemptAvailable } from './lib/queueAttempts.js'
+import { newQueueMaxAttempts, hasValidQueueAttempts, validateQueueAttempts, validateQueueAttemptAvailable } from './lib/queueAttempts.js'
 import { assessEtherOperations } from './lib/etherAssessment.js'
 import { recordOutcomeAssertion, summarizeOutcomeAssertions } from './lib/outcomeAssertions.js'
 import { JsonRpcProvider } from 'ethers'
@@ -2902,7 +2902,9 @@ app.get('/api/ops/ether/assessment', authenticateToken, requireScopes('ops:*'), 
       processing: operations.queue.processing,
       failed: operations.queue.failed,
       dead: operations.queue.dead,
-      manualReview: operations.queue.manualReview
+      manualReview: operations.queue.manualReview,
+      invalidAttempts: operations.queue.invalidAttempts,
+      exhaustedAttempts: operations.queue.exhaustedAttempts
     },
     webhooks: {
       unknown: operations.webhooks.unknown,
@@ -2976,6 +2978,8 @@ app.get('/metrics', authenticateToken, requireScopes('ops:*'), (req, res) => {
     ['paytray_webhook_producer_pending', operations.webhooks.producerPending],
     ['paytray_webhook_unknown_status', operations.webhooks.unknown],
     ['paytray_queue_unknown_status', operations.queue.unknown],
+    ['paytray_queue_invalid_attempts', operations.queue.invalidAttempts],
+    ['paytray_queue_exhausted_attempts', operations.queue.exhaustedAttempts],
     ['paytray_snapshot_write_failures_total', snapshot.failures],
     ['paytray_snapshot_last_write_success', snapshot.lastWriteSucceeded === null ? -1 : Number(snapshot.lastWriteSucceeded)],
     ['paytray_snapshot_dirty', Number(snapshot.dirty)],
@@ -3207,8 +3211,17 @@ app.post('/api/ops/reconciliation/run', authenticateToken, requireScopes('ops:*'
           })
           markStateDirty()
         } else {
-          const nextStatus = status.manualReview ? 'manual_review' : existing.status === 'manual_review' ? 'pending' : existing.status
-          const lastError = status.reasons.join(',')
+          let nextStatus = existing.status
+          let lastError = status.reasons.join(',')
+          if (status.manualReview) {
+            nextStatus = 'manual_review'
+          } else if (existing.status === 'manual_review') {
+            if (!hasValidQueueAttempts(existing)) {
+              lastError = 'invalid_queue_attempts'
+            } else {
+              nextStatus = existing.attempts < existing.maxAttempts ? 'pending' : 'dead'
+            }
+          }
           if (existing.status !== nextStatus || existing.lastError !== lastError) {
             existing.status = nextStatus
             existing.lastError = lastError

@@ -1,6 +1,9 @@
+import { hasValidQueueAttempts } from './queueAttempts.js'
+
 export function computeOperationalBacklogMetrics(jobs, deliveries) {
   const queue = {
-    total: 0, pending: 0, processing: 0, failed: 0, dead: 0, manualReview: 0, completed: 0, unknown: 0
+    total: 0, pending: 0, processing: 0, failed: 0, dead: 0, manualReview: 0, completed: 0, unknown: 0,
+    invalidAttempts: 0, exhaustedAttempts: 0
   }
   const webhooks = {
     total: 0, producerPending: 0, pending: 0, processing: 0, failed: 0, dead: 0, delivered: 0, unknown: 0
@@ -8,6 +11,10 @@ export function computeOperationalBacklogMetrics(jobs, deliveries) {
 
   for (const job of jobs) {
     queue.total += 1
+    if (job?.status === 'pending' || job?.status === 'failed') {
+      if (!hasValidQueueAttempts(job)) queue.invalidAttempts += 1
+      else if (job.attempts >= job.maxAttempts) queue.exhaustedAttempts += 1
+    }
     switch (job?.status) {
       case 'pending': queue.pending += 1; break
       case 'processing': queue.processing += 1; break

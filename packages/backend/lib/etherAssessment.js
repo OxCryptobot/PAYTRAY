@@ -63,6 +63,18 @@ const FIELDS = [
     positive: ['QUEUE_MANUAL_REVIEW_PRESENT', 'Queue jobs require manual review.', 'Inspect the affected jobs and their recorded evidence.', 'warning']
   },
   {
+    group: 'queue', key: 'invalidAttempts', type: 'number',
+    unknown: ['QUEUE_INVALID_ATTEMPTS_UNKNOWN', 'Queue attempt validity is unavailable.', 'Check queue metric reporting.'],
+    zero: ['QUEUE_INVALID_ATTEMPTS_ZERO', 'No pending or failed jobs have malformed attempt counters.', 'Continue monitoring queue integrity.'],
+    positive: ['QUEUE_INVALID_ATTEMPTS_PRESENT', 'Pending or failed jobs have malformed attempt counters.', 'Inspect affected jobs and reconcile their counters before processing.', 'warning']
+  },
+  {
+    group: 'queue', key: 'exhaustedAttempts', type: 'number',
+    unknown: ['QUEUE_EXHAUSTED_ATTEMPTS_UNKNOWN', 'Queue attempt exhaustion is unavailable.', 'Check queue metric reporting.'],
+    zero: ['QUEUE_EXHAUSTED_ATTEMPTS_ZERO', 'No pending or failed jobs are already at their attempt limit.', 'Continue monitoring queue integrity.'],
+    positive: ['QUEUE_EXHAUSTED_ATTEMPTS_PRESENT', 'Pending or failed jobs have reached their attempt limit.', 'Inspect affected jobs; review outcomes before any operator retry.', 'warning']
+  },
+  {
     group: 'webhooks', key: 'unknown', type: 'number',
     unknown: ['WEBHOOK_UNKNOWN_UNAVAILABLE', 'The webhook unknown-status count is unavailable.', 'Check webhook metric reporting.'],
     zero: ['WEBHOOK_UNKNOWN_ZERO', 'The webhook unknown-status count is zero.', 'Continue monitoring webhook statuses.'],
@@ -124,7 +136,7 @@ function readObject(value, expectedKeys) {
 /**
  * Assess explicit normalized evidence without performing I/O or changing it.
  * Input: { snapshot: { dirty, writing, lastWriteSucceeded, failures },
- *          queue: { unknown, pending, processing, failed, dead, manualReview },
+ *          queue: { unknown, pending, processing, failed, dead, manualReview, invalidAttempts, exhaustedAttempts },
  *          webhooks: { unknown, pending, processing, failed, dead, producerPending } }.
  * Flags are booleans, counts are nonnegative safe integers, and null means
  * unavailable/unknown. Every field is required and extra fields are rejected.
@@ -133,7 +145,7 @@ export function assessEtherOperations(input) {
   const root = readObject(input, ['snapshot', 'queue', 'webhooks'])
   const groups = {
     snapshot: readObject(root.snapshot, ['dirty', 'writing', 'lastWriteSucceeded', 'failures']),
-    queue: readObject(root.queue, ['unknown', 'pending', 'processing', 'failed', 'dead', 'manualReview']),
+    queue: readObject(root.queue, ['unknown', 'pending', 'processing', 'failed', 'dead', 'manualReview', 'invalidAttempts', 'exhaustedAttempts']),
     webhooks: readObject(root.webhooks, ['unknown', 'pending', 'processing', 'failed', 'dead', 'producerPending'])
   }
   const observations = FIELDS.map(({ group, key, type, unknown, zero, positive }) => {
